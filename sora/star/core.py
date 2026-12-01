@@ -3,6 +3,7 @@ import warnings
 import astropy.units as u
 import numpy as np
 from astropy.coordinates import SkyCoord
+from astropy.table import MaskedColumn, Table
 from astropy.time import Time
 
 from sora.config import get_config, input_tests
@@ -162,6 +163,120 @@ class Star(MetaStar):
                 warnings.warn('{0} mag already defined. {0}={1} will be replaced by {0}={2}'.format(
                     key, self.mag[key], mag))
             self.mag[key] = mag
+
+    def check_close_stars(self, radius=5 * u.arcsec, *, table=None, warn=True):
+        """Check for nearby catalogue stars that could blend with this star.
+
+        Parameters
+        ----------
+        radius : `float` or `astropy.units.Quantity`, optional
+            Search radius. A plain number is interpreted as arcseconds.
+        table : `astropy.table.Table`, optional
+            Prefetched results with the column names of this star's catalogue
+            and ICRS coordinates in degrees. If omitted, query the catalogue.
+        warn : `bool`, optional
+            If True (default), emit a `UserWarning` when close neighbors are
+            found (or if a query hits the row limit).
+
+        Returns
+        -------
+        neighbors : `astropy.table.Table`
+            Catalogue rows sorted by ``separation`` (arcsec), with
+            ``position_angle`` (degrees east of north from the target),
+            ``delta_G`` (neighbor minus target, in mag), and ``flux_dilution``.
+            The last column gives the fraction of target-plus-neighbor G-band
+            flux contributed by each neighbor considered individually, assuming
+            both are fully inside the aperture. Photometry is G-band only; both
+            photometry columns are masked where either G magnitude is
+            unavailable (including catalogues without a G band).
+
+        Notes
+        -----
+        Use a target position at the same epoch as the catalogue coordinates.
+        The check does not propagate positions to the occultation epoch.
+        The target is excluded by source ID where available, or by a separation
+        below 0.1 arcsec otherwise.
+        """
+        radius = u.Quantity(radius, u.arcsec)
+        if not radius.isscalar or not np.isfinite(radius) or radius <= 0 * u.arcsec:
+            raise ValueError('radius must be a finite positive angle')
+
+        catalog = self.catalogue
+        g_column = (catalog.band or {}).get('G')
+        target = SkyCoord(self.coord.ra, self.coord.dec, frame='icrs')
+        query_limit = 10000
+        if table is None:
+            def _query(cat):
+                g_col = (cat.band or {}).get('G')
+                cols = [cat.code, cat.ra, cat.dec]
+                if g_col is not None:
+                    cols.append(g_col)
+                return cat.search_region(target, radius=radius, columns=cols, row_limit=query_limit)
+
+            try:
+                results = _query(catalog)
+            except Exception as exc:
+                fallback = self.__get_fallback_catalogue(catalog, exc)
+                if fallback is None:
+                    raise
+                catalog = fallback
+                g_column = (catalog.band or {}).get('G')
+                results = _query(catalog)
+            table = results[0] if len(results) else Table()
+            if warn and len(table) >= query_limit:
+                warnings.warn(
+                    f'Catalogue query returned {len(table)} rows (row limit {query_limit}); '
+                    'results may be truncated.',
+                    UserWarning, stacklevel=2,
+                )
+
+        if len(table):
+            missing_cols = [c for c in (catalog.ra, catalog.dec) if c not in table.colnames]
+            if missing_cols:
+                raise ValueError(
+                    f"table is missing required coordinate column(s) {missing_cols} "
+                    f"for catalogue '{catalog.name}'"
+                )
+            ra = np.ma.asarray(table[catalog.ra], dtype=float).filled(np.nan)
+            dec = np.ma.asarray(table[catalog.dec], dtype=float).filled(np.nan)
+            coords = SkyCoord(ra, dec, unit=u.deg, frame='icrs')
+            separation = target.separation(coords)
+            is_target = separation < 0.1 * u.arcsec
+            if self.code and catalog.code in table.colnames:
+                codes = np.char.strip(np.ma.asarray(table[catalog.code]).astype(str).filled(''))
+                target_code = str(self.code).strip()
+                is_target = np.where(codes != '', codes == target_code, is_target)
+            keep = (separation <= radius) & ~is_target
+            neighbors = Table(table[keep])
+            neighbors['separation'] = separation[keep].to(u.arcsec)
+            neighbors['position_angle'] = target.position_angle(coords[keep]).to(u.deg)
+            neighbors.sort('separation')
+        else:
+            neighbors = Table(table)
+            neighbors['separation'] = [] * u.arcsec
+            neighbors['position_angle'] = [] * u.deg
+
+        delta_g = np.full(len(neighbors), np.nan)
+        if g_column in neighbors.colnames:
+            g_mag = np.ma.asarray(neighbors[g_column], dtype=float).filled(np.nan)
+            target_g = self.mag.get('G', np.nan)
+            if np.ma.is_masked(target_g):
+                target_g = np.nan
+            delta_g = g_mag - float(target_g)
+        missing = ~np.isfinite(delta_g)
+        neighbors['delta_G'] = MaskedColumn(delta_g, mask=missing, unit=u.mag)
+        with np.errstate(over='ignore'):
+            dilution = 1 / (1 + 10 ** (0.4 * delta_g))
+        neighbors['flux_dilution'] = MaskedColumn(dilution, mask=missing, unit=u.one)
+
+        if warn and len(neighbors):
+            warnings.warn(
+                f'{len(neighbors)} close catalogue source(s) within {radius:.3g} of the target '
+                f'(nearest: {neighbors["separation"][0]:.3g} arcsec). '
+                'Check the target identification and possible flux dilution in the photometric aperture.',
+                UserWarning, stacklevel=2,
+            )
+        return neighbors
 
     def set_diameter(self, diameter):
         """Sets a user-defined diameter for the star, in mas.
