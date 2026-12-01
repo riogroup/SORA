@@ -125,6 +125,8 @@ class Occultation:
         meta = {
             'name': self.body.name, 'radius': self.body.radius.to(u.km).value,
             'error_ra': self.body.ephem.error_ra.to(u.mas).value, 'error_dec': self.body.ephem.error_dec.to(u.mas).value}
+        if isinstance(getattr(self.body.ephem, 'meta', None), dict) and self.body.ephem.meta.get('kernels'):
+            meta['ephem'] = self.body.ephem.meta['kernels']
         self.predict = PredictionTable(
             time=[tca], coord_star=[self.star.get_position(tca, observer=reference_center)],
             coord_obj=[self.body.ephem.get_position(tca, observer=reference_center)],

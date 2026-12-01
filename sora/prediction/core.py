@@ -329,7 +329,8 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
     meta = {'name': ephem.name or getattr(body, 'shortname', ''), 'time_beg': time_beg, 'time_end': time_end,
             'maglim': mag_lim, 'max_ca': mindist, 'radius': radius.to(u.km).value,
             'error_ra': ephem.error_ra.to(u.mas).value, 'error_dec': ephem.error_dec.to(u.mas).value,
-            'ephem': ephem.meta['kernels'], 'catalogue': catalog.name}
+            'ephem': ephem.meta['kernels'], 'catalogue': catalog.name,
+            'prediction_date': Time.now().utc.iso[:10]}
     if not occs:
         print('\nNo stellar occultation was found.')
         return PredictionTable(meta=meta)

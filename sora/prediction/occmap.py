@@ -161,6 +161,17 @@ def plot_occ_map(name, radius, coord, time, ca, pa, vel, dist, mag=0, longi=0, *
     band : `str`, default='G'
         Photometric band name used in the map labels.
 
+    ephem : `str`, `list` of `str`, optional
+        Ephemeris version or kernel identifier(s) to print in the map footer
+        when ``labels=True``. A sequence of strings is joined with ``'/'``.
+        Pass ``False`` or ``None`` to omit.
+
+    prediction_date : `str`, `astropy.time.Time`, `bool`, optional
+        Date of prediction to print in the map footer when ``labels=True``.
+        Accepts a scalar ``Time`` (formatted as ``YYYY-MM-DD`` UTC), ``True``
+        for the current UTC date, or a free-form string (e.g. ``'2026-12-01'``).
+        Pass ``False`` or ``None`` to omit.
+
     nameimg : `str`, optional
         Change the name of the saved image.
 
@@ -334,16 +345,17 @@ def plot_occ_map(name, radius, coord, time, ca, pa, vel, dist, mag=0, longi=0, *
     When producing the map, only one of 'centermap_geo' or 'centermap_delta'
     options can be used at a time.
     """
+    import textwrap
     import matplotlib.pyplot as plt
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
 
     allowed_kwargs = ['alpha', 'arrow', 'atcolor', 'atm', 'centermap_delta', 'centermap_geo', 'centerproj',
-                      'chcolor', 'chord_delta', 'chord_geo', 'countries', 'cpoints', 'cscale', 'dpi', 'ercolor',
-                      'error', 'fmt', 'hcolor', 'heights', 'labels', 'lncolor', 'mapsize', 'mapstyle', 'meridians',
-                      'nameimg', 'nscale', 'offset', 'outcolor', 'parallels', 'path', 'pscale', 'ptcolor',
-                      'resolution', 'ring', 'rncolor', 'site_name', 'sites', 'sscale', 'states', 'zoom',
-                      'site_box_alpha', 'band']
+                      'chcolor', 'chord_delta', 'chord_geo', 'countries', 'cpoints', 'cscale', 'dpi', 'ephem',
+                      'ercolor', 'error', 'fmt', 'hcolor', 'heights', 'labels', 'lncolor', 'mapsize', 'mapstyle',
+                      'meridians', 'nameimg', 'nscale', 'offset', 'outcolor', 'parallels', 'path', 'prediction_date',
+                      'pscale', 'ptcolor', 'resolution', 'ring', 'rncolor', 'site_name', 'sites', 'sscale', 'states',
+                      'zoom', 'site_box_alpha', 'band']
     input_tests.check_kwargs(kwargs, allowed_kwargs=allowed_kwargs)
 
     map_config = get_config().occ_map
@@ -370,6 +382,40 @@ def plot_occ_map(name, radius, coord, time, ca, pa, vel, dist, mag=0, longi=0, *
     occs['magG'] = mag
     band = str(kwargs.get('band', 'G'))
     occs['longi'] = longi
+
+    # Validate optional map footer metadata early
+    ephem_label = kwargs.get('ephem', None)
+    pred_date = kwargs.get('prediction_date', None)
+    ephem_str = ''
+    pred_date_str = ''
+    if ephem_label is True:
+        raise ValueError(
+            'ephem=True is only supported via PredictRow/PredictionTable.plot_occ_map(); '
+            'pass a string or sequence of strings to plot_occ_map().'
+        )
+    elif isinstance(ephem_label, str):
+        if ephem_label.strip():
+            ephem_str = 'Ephemeris: {}'.format(ephem_label.strip())
+    elif isinstance(ephem_label, (list, tuple)):
+        if not all(isinstance(item, str) for item in ephem_label):
+            raise TypeError('ephem sequence elements must be strings')
+        joined = '/'.join(item.strip() for item in ephem_label if item.strip())
+        if joined:
+            ephem_str = 'Ephemeris: {}'.format(joined)
+    elif ephem_label not in (None, False):
+        raise TypeError('ephem keyword must be a string, sequence of strings, False, or None')
+
+    if pred_date is True:
+        pred_date_str = 'Prediction date: {}'.format(Time.now().utc.iso[:10])
+    elif isinstance(pred_date, Time):
+        if not pred_date.isscalar:
+            raise ValueError('prediction_date Time must be scalar')
+        pred_date_str = 'Prediction date: {}'.format(pred_date.utc.iso[:10])
+    elif isinstance(pred_date, str):
+        if pred_date.strip():
+            pred_date_str = 'Prediction date: {}'.format(pred_date.strip())
+    elif pred_date not in (None, False):
+        raise TypeError('prediction_date keyword must be a string, scalar Time, bool, or None')
 
     mapstyle = kwargs.get('mapstyle', map_config.style)
     if mapstyle not in [1, 2]:
@@ -786,8 +832,32 @@ def plot_occ_map(name, radius, coord, time, ca, pa, vel, dist, mag=0, longi=0, *
     # plots the map
     if labels:
         axf.set_title(title, family='monospace', weight='bold', fontsize=22)
-        axf.text(0.5, -0.1, labelx, va='bottom', ha='center', rotation='horizontal', rotation_mode='anchor',
-                 transform=axf.transAxes, family='monospace', weight='bold', fontsize=22)
+        labelx_artist = axf.text(
+            0.5, -0.1, labelx, va='bottom', ha='center', rotation='horizontal', rotation_mode='anchor',
+            transform=axf.transAxes, family='monospace', weight='bold', fontsize=22)
+        if ephem_str or pred_date_str:
+            wrap_width = max(24, int(mapsize[0].to(u.cm).value * 1.9))
+            if ephem_str and pred_date_str and len(ephem_str) + 3 + len(pred_date_str) <= wrap_width:
+                footer_text = '{} | {}'.format(ephem_str, pred_date_str)
+            else:
+                footer_lines = []
+                if ephem_str:
+                    footer_lines.append(textwrap.fill(ephem_str, width=wrap_width, break_long_words=True))
+                if pred_date_str:
+                    footer_lines.append(pred_date_str)
+                footer_text = '\n'.join(footer_lines)
+            footer_artist = fig.text(
+                0.5, 0.015, footer_text, va='bottom', ha='center', family='monospace', fontsize=15)
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            fig_h = fig.get_window_extent(renderer=renderer).height
+            footer_bb = footer_artist.get_window_extent(renderer=renderer)
+            labelx_bb = labelx_artist.get_window_extent(renderer=renderer)
+            needed_px = footer_bb.y1 - labelx_bb.y0 + 8.0
+            if needed_px > 0 and fig_h > 0:
+                cur_bottom = axf.get_position().y0
+                new_bottom = min(0.55, cur_bottom + needed_px / fig_h)
+                fig.subplots_adjust(bottom=new_bottom)
     filepath = os.path.join(path, '{}.{}'.format(nameimg, fmt))
     plt.savefig(filepath, format=fmt, dpi=dpi)
     print('{}.{} generated'.format(nameimg, fmt))
