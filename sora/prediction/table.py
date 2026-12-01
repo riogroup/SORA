@@ -186,14 +186,45 @@ class PredictRow(Row):
             If True, it plots the arrow with the occultation direction. When
             omitted, uses the configured value.
 
+        ephem : `str`, `list` of `str`, `bool`, optional
+            Ephemeris version or kernel identifier(s) to print in the map footer
+            when ``labels=True``. If ``True``, reads ``self.meta['ephem']``
+            when present (warns and omits if absent). Pass ``False`` or ``None``
+            to omit.
+
+        prediction_date : `str`, `astropy.time.Time`, `bool`, optional
+            Date of prediction to print in the map footer when ``labels=True``.
+            If ``True``, reads ``self.meta['prediction_date']`` when present
+            (warns and omits if absent, rather than substituting today's date).
+            Also accepts a scalar ``Time`` or free-form string. Pass ``False``
+            or ``None`` to omit.
+
 
         Notes
         -----
         Only one of centermap_geo and centermap_delta can be given.
         """
+        import warnings
         from .occmap import plot_occ_map
 
         radius = kwargs.pop('radius', self.meta['radius'])
+        if kwargs.get('ephem') is True:
+            ephem_meta = self.meta.get('ephem', None)
+            if not ephem_meta:
+                warnings.warn("ephem metadata is not available; omitting ephemeris from map.", UserWarning)
+                kwargs['ephem'] = None
+            else:
+                kwargs['ephem'] = ephem_meta
+        if kwargs.get('prediction_date') is True:
+            pred_meta = self.meta.get('prediction_date', None)
+            if not pred_meta:
+                warnings.warn(
+                    "prediction_date metadata is not available; omitting prediction date from map.",
+                    UserWarning,
+                )
+                kwargs['prediction_date'] = None
+            else:
+                kwargs['prediction_date'] = pred_meta
         mag = 0
         for col in self.colnames:
             if self.columns[col].unit == u.mag:
