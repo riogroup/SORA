@@ -314,6 +314,9 @@ class LightCurve:
     def set_flux(self, **kwargs):
         """Sets the flux for the LightCurve.
 
+        Rows with non-finite or masked times, fluxes, or flux errors are
+        removed with a warning. Finite zero and negative fluxes are retained.
+
         Parameters
         ----------
         exptime : `int`, `float`, required
@@ -360,81 +363,83 @@ class LightCurve:
         from .utils import read_lc_file
         import scipy.stats as scst
 
-        input_done = False
-        usecols = None
-        if 'usecols' in kwargs:
-            usecols = kwargs['usecols']
-        skiprows = 0
-        if 'skiprows' in kwargs:
-            skiprows = int(kwargs['skiprows'])
         if 'file' in kwargs:
-            try:
-                lc_data = read_lc_file(kwargs['file'], usecols=usecols, skiprows=skiprows)
-                if len(lc_data) == 2:
-                    time, self.flux = lc_data
-                elif len(lc_data) == 3:
-                    time, self.flux, self.dflux = lc_data
-            except:
-                pass
-            if hasattr(self, 'flux'):
-                self.flux_obs = self.flux
-            if not hasattr(self, 'flux_obs'):
-                raise ValueError('Input file must have 2 or 3 columns')
-            input_done = True
-        if 'time' in kwargs and 'flux' in kwargs:
-            if input_done:
+            if 'time' in kwargs and 'flux' in kwargs:
                 raise ValueError('Only one type of input can be given. Please refer to the tutorial.')
-            self.flux = kwargs['flux']
-            time = kwargs['time']
-            if len(self.flux) != len(time):
-                raise ValueError('time and flux must have the same length')
-            if 'dflux' in kwargs:
-                self.dflux = kwargs['dflux']
-                if len(self.flux) != len(self.dflux):
-                    raise ValueError('dflux must have the same length as flux and time')
-            input_done = True
-        if not input_done:
+            time, flux, *errors = read_lc_file(kwargs['file'], usecols=kwargs.get('usecols'),
+                                             skiprows=int(kwargs.get('skiprows', 0)))
+            dflux = errors[0] if errors else None
+        elif 'time' in kwargs and 'flux' in kwargs:
+            time, flux = kwargs['time'], kwargs['flux']
+            dflux = kwargs.get('dflux')
+        else:
             raise ValueError('Input parameters not satisfied')
+
+        time = time if isinstance(time, Time) else np.asanyarray(time)
+        flux = np.asanyarray(flux)
+        if time.ndim != 1 or flux.ndim != 1 or time.shape != flux.shape:
+            raise ValueError('time and flux must be one-dimensional and have the same length')
+        valid = ~time.mask if isinstance(time, Time) else np.ma.filled(np.isfinite(time), False)
+        valid &= np.ma.filled(np.isfinite(flux), False)
+        if dflux is not None:
+            dflux = np.asanyarray(dflux)
+            if dflux.shape != flux.shape:
+                raise ValueError('dflux must have the same length as flux and time')
+            valid &= np.ma.filled(np.isfinite(dflux), False)
+
         if 'exptime' not in kwargs:
             raise ValueError('exptime not defined')
         if kwargs['exptime'] <= 0:
             raise ValueError('Exposure time can not be zero or negative')
+
+        removed = valid.size - np.count_nonzero(valid)
+        if removed:
+            warnings.warn(f'Removed {removed} light curve point(s) with non-finite or masked time, flux or flux error.',
+                          stacklevel=2)
+        if not np.any(valid):
+            raise ValueError('No valid light curve points remain')
+
+        time = time[valid]
+        if not isinstance(time, Time) and np.all(time > 2400000):
+            time = Time(time, format='jd')
+        if 'tref' in kwargs:
+            self.tref = kwargs['tref']
+        if isinstance(time, Time):
+            if time.masked:
+                # Slicing a masked Time keeps the mask wrapper even when every retained time is valid.
+                time = Time(np.asarray(time.jd1), np.asarray(time.jd2), format='jd',
+                            scale=time.scale, location=time.location)
+            if not hasattr(self, 'tref'):
+                self.tref = Time(time[0].iso.split(' ')[0] + ' 00:00:00.000')
+        elif not hasattr(self, 'tref'):
+            raise ValueError('tref must be given')
         else:
-            self.exptime = kwargs['exptime']
+            time = self.tref + time*u.s
+
         if 'vel' in kwargs:
             self.set_vel(vel=kwargs['vel'])
         if 'dist' in kwargs:
             self.set_dist(dist=kwargs['dist'])
         if 'd_star' in kwargs:
             self.set_star_diam(d_star=kwargs['d_star'])
-        if 'tref' in kwargs:
-            self.tref = kwargs['tref']
-        if 'time' in locals():
-            if type(time) == Time:
-                if not hasattr(self, 'tref'):
-                    self.tref = Time(time[0].iso.split(' ')[0] + ' 00:00:00.000')
-            elif all(time > 2400000):
-                time = Time(time, format='jd')
-                if not hasattr(self, 'tref'):
-                    self.tref = Time(time[0].iso.split(' ')[0] + ' 00:00:00.000')
-            elif not hasattr(self, 'tref'):
-                raise ValueError('tref must be given')
-            else:
-                time = self.tref + time*u.s
-            order = np.argsort(time)
-            self._time = time[order]
-            self.model = np.ones(len(time))
-            self.flux = self.flux[order]
-            self.flux_obs = self.flux
-            if self.dflux is not None:
-                self.dflux = self.dflux[order]
-            self.initial_time = np.min(time)
-            self.end_time = np.max(time)
-            time_diffs = time_diffs = (self._time[1:] - self._time[:-1]).sec
-            self.cycle = scst.mode(time_diffs, keepdims=False).mode
-            if self.cycle < self.exptime:
-                warnings.warn('Exposure time ({:0.4f} seconds) higher than Cycle time ({:0.4f} seconds)'.
-                              format(self.exptime, self.cycle))
+        order = np.argsort(time)
+        rows = np.flatnonzero(valid)[order]
+        self._time = time[order]
+        self.model = np.ones(len(time))
+        self.time_model = None
+        self.flux = self.flux_obs = np.asarray(flux[rows], dtype=float)
+        self.dflux = np.asarray(dflux[rows], dtype=float) if dflux is not None else None
+        for attr in ('normalizer_flux', 'normalizer_mask', 'model_geometric', 'model_fresnel', 'model_star'):
+            if hasattr(self, attr):
+                delattr(self, attr)
+        self.exptime = kwargs['exptime']
+        self.initial_time = self._time[0]
+        self.end_time = self._time[-1]
+        time_diffs = (self._time[1:] - self._time[:-1]).sec
+        self.cycle = scst.mode(time_diffs, keepdims=False).mode if time_diffs.size else np.nan
+        if self.cycle < self.exptime:
+            warnings.warn('Exposure time ({:0.4f} seconds) higher than Cycle time ({:0.4f} seconds)'.
+                          format(self.exptime, self.cycle))
 
     def set_exptime(self, exptime):
         """Sets the light curve exposure time.
@@ -552,7 +557,7 @@ class LightCurve:
             Degree of the polynomial to be fitted.
 
         mask : `bool` array
-            Which values to be fitted.
+            Which values to fit, in the order of the retained and sorted light curve points.
 
         flux_min : `int`, `float`
             Event flux to be set as 0.
@@ -562,6 +567,11 @@ class LightCurve:
 
         plot : `bool`
             If True plot the steps for visual aid.
+
+        Raises
+        ------
+        ValueError
+            If the fitted baseline is zero, near zero, or non-finite at any observation time.
         """
         from .utils import fit_pol
         import matplotlib.pyplot as plt
@@ -569,18 +579,27 @@ class LightCurve:
         # Create a mask where the polynomial fit will be done
         if type(self.flux) == type(None):
             raise ValueError('Normalization is only possible when a LightCurve is instantiated with time and flux.')
+        time = self.time
+        time_span = time.max() - time.min()
+        if time_span <= 0:
+            raise ValueError('Normalization requires at least two distinct light curve times.')
         self.reset_flux()
         lc_flux = (self.flux - flux_min)/(flux_max-flux_min)
+        if not np.any(lc_flux):
+            raise ValueError('Normalization requires a nonzero flux baseline.')
         if mask is None:
             preliminar_occ = self.occ_detect(maximum_duration=((self.end_time - self.initial_time).value*u.d.to('s'))/3)
             tmax = preliminar_occ['emersion_time']+1.00*preliminar_occ['occultation_duration']
             tmin = preliminar_occ['immersion_time']-1.00*preliminar_occ['occultation_duration']
             chord = preliminar_occ['occultation_duration']
             mask = np.invert((self.time > tmin-(chord/2)) & (self.time < tmax+(chord/2)))
-        norm_time = (self.time - self.time.min())/(self.time.max()-self.time.min())
+        norm_time = (time - time.min())/time_span
+        baseline = lc_flux[mask]
+        if not np.any(baseline):
+            raise ValueError('Normalization requires a nonzero flux baseline.')
         if poly_deg is not None:
             n = poly_deg
-            p, err = fit_pol(norm_time[mask], lc_flux[mask], n)
+            p, err = fit_pol(norm_time[mask], baseline, n)
             flux_poly_model = np.zeros(len(norm_time))
             for ii in np.arange(n+1):
                 flux_poly_model = flux_poly_model + p[ii]*(norm_time**(n-ii))
@@ -591,7 +610,7 @@ class LightCurve:
                 plt.show()
         else:
             n = 0
-            p, err = fit_pol(norm_time[mask], lc_flux[mask], n)
+            p, err = fit_pol(norm_time[mask], baseline, n)
             flux_poly_model = np.zeros(len(norm_time))
             for ii in np.arange(n+1):
                 flux_poly_model += p[ii]*(norm_time**(n-ii))
@@ -601,7 +620,7 @@ class LightCurve:
                 plt.title('Polynomial degree = {}'.format(n), fontsize=15)
                 plt.show()
             for nn in np.arange(1, 10):
-                p, err = fit_pol(norm_time[mask], lc_flux[mask], nn)
+                p, err = fit_pol(norm_time[mask], baseline, nn)
                 flux_poly_model_new = np.zeros(len(norm_time))
                 for ii in np.arange(nn+1):
                     flux_poly_model_new += p[ii]*(norm_time**(nn-ii))
@@ -618,6 +637,9 @@ class LightCurve:
                     print('Normalization using a {} degree polynomial'.format(n))
                     print('There is no improvement with a {} degree polynomial'.format(n+1))
                     break
+        tolerance = np.finfo(flux_poly_model.dtype).eps * np.max(np.abs(baseline))
+        if not np.all(np.isfinite(flux_poly_model) & (np.abs(flux_poly_model) > tolerance)):
+            raise ValueError('Cannot normalize with a zero, near-zero or non-finite fitted flux baseline.')
         self.flux = lc_flux/flux_poly_model
         self.normalizer_flux = flux_poly_model
         self.normalizer_mask = mask
