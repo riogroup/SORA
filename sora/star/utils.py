@@ -38,18 +38,23 @@ def search_star(**kwargs):
         Query result with catalogue information.
     """
     from astroquery.vizier import Vizier
+    from .catalog import query_vizier_servers, STAR_QUERY_TIMEOUT
 
-    input_tests.check_kwargs(kwargs, allowed_kwargs=['catalog', 'code', 'columns', 'coord', 'verbose', 'radius'])
+    input_tests.check_kwargs(kwargs, allowed_kwargs=[
+        'catalog', 'code', 'columns', 'coord', 'verbose', 'radius'])
     row_limit = 100
     if 'verbose' in kwargs and kwargs['verbose']:
         print('\nDownloading star parameters from {}'.format(kwargs['catalog']))
-    vquery = Vizier(columns=kwargs['columns'], row_limit=row_limit, timeout=600)
     if 'code' in kwargs:
-        catalogue = vquery.query_constraints(catalog=kwargs['catalog'], Source=kwargs['code'], cache=False)
+        method, criteria = 'query_constraints', {'Source': kwargs['code']}
     elif 'coord' in kwargs:
-        catalogue = vquery.query_region(kwargs['coord'], radius=kwargs['radius'], catalog=kwargs['catalog'], cache=False)
+        method, criteria = 'query_region', {'coordinates': kwargs['coord'], 'radius': kwargs['radius']}
     else:
         raise ValueError('At least a code or coord should be given as input')
+    catalogue, _ = query_vizier_servers(
+        Vizier, method, kwargs['catalog'],
+        dict(columns=kwargs['columns'], row_limit=row_limit, timeout=STAR_QUERY_TIMEOUT),
+        criteria, automatic=kwargs['catalog'] == 'I/297/out')
     return catalogue
 
 

@@ -1,4 +1,5 @@
 import warnings
+from copy import copy
 
 import astropy.units as u
 import numpy as np
@@ -9,7 +10,8 @@ from sora.config import input_tests
 from sora.config.decorators import deprecated_alias, deprecated_function
 from .meta import MetaStar
 from .utils import search_star, van_belle, kervella, spatial_motion, choice_star
-from .catalog import allowed_catalogues, gaiadr3, should_fallback_to_gaiadr3
+from .catalog import (allowed_catalogues, should_fallback_to_gaiadr3,
+                      gaiadr3, VizierQueryError, VizierCatalogue)
 
 warnings.simplefilter('always', UserWarning)
 
@@ -92,6 +94,9 @@ class Star(MetaStar):
                           'pmdec', 'pmra', 'ra', 'rad_vel']
         input_tests.check_kwargs(kwargs, allowed_kwargs=allowed_kwargs)
         catalogue = allowed_catalogues.get_default(catalogue)
+        if isinstance(catalogue, VizierCatalogue):
+            catalogue = copy(catalogue)
+        self._gaiadr3_fallback = copy(gaiadr3)
         self.catalogue = catalogue
         self._catalogue = catalogue.name
         self.catalogue_name = catalogue.name
@@ -317,9 +322,11 @@ class Star(MetaStar):
             try:
                 catalogue = catalog.search_star(code=self.code)
             except Exception as e:
+                if isinstance(e, VizierQueryError):
+                    raise
                 if should_fallback_to_gaiadr3(catalog, e):
-                    warnings.warn('TapLinea timed out. Retrying Gaia DR3 search on VizieR.')
-                    return self.__searchgaia(catalog=gaiadr3)
+                    warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
+                    return self.__searchgaia(catalog=self._gaiadr3_fallback)
                 raise ValueError(f"Search by code failed: {e}")
         elif hasattr(self, 'coord') and self.coord:
             search_radii = [1, 2, 4, 8, 16, 32] * u.arcsec
@@ -332,9 +339,11 @@ class Star(MetaStar):
                     if radius < max(search_radii):
                         print(f"Retrying search with a larger radius: {radius * 2}", end="\r")
                 except Exception as e:
+                    if isinstance(e, VizierQueryError):
+                        raise
                     if should_fallback_to_gaiadr3(catalog, e):
-                        warnings.warn('TapLinea timed out. Retrying Gaia DR3 search on VizieR.')
-                        return self.__searchgaia(catalog=gaiadr3)
+                        warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
+                        return self.__searchgaia(catalog=self._gaiadr3_fallback)
                     warnings.warn(f"Search failed at radius {radius}: {e}")
                 
             if not catalogue or len(catalogue) == 0:
@@ -350,6 +359,9 @@ class Star(MetaStar):
                 print('The list below is sorted by distance. Please select the correct star')
             catalogue = choice_star(catalogue, self.coord, catalog.get_choice_columns(), source='gaia')
         cat_data = catalog.parse_catalogue(catalogue)
+        self.catalogue = catalog
+        self._catalogue = catalog.name
+        self.catalogue_name = catalog.name
         keys = ['ra', 'dec', 'pmra', 'pmdec', 'parallax', 'rad_vel']
         for key in keys:
             setattr(self, key, cat_data[key][0])
