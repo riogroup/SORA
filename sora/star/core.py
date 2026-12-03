@@ -89,7 +89,7 @@ class Star(MetaStar):
         self._attributes = {}
         self.mag = {}
         self.errors = {'ra': 0*u.mas, 'dec': 0*u.mas, 'parallax': 0*u.mas, 'pmra': 0*u.mas/u.year,
-                       'pmdec': 0*u.mas/u.year, 'rad_vel': 0*u.km/u.year}
+                       'pmdec': 0*u.mas/u.year, 'rad_vel': 0*u.km/u.s}
         allowed_kwargs = ['bjones', 'cgaudin', 'code', 'coord', 'dec', 'epoch', 'local', 'verbose', 'nomad', 'parallax',
                           'pmdec', 'pmra', 'ra', 'rad_vel']
         input_tests.check_kwargs(kwargs, allowed_kwargs=allowed_kwargs)
@@ -102,8 +102,10 @@ class Star(MetaStar):
         self.catalogue_name = catalogue.name
         self._verbose = kwargs.get('verbose', True)
         local = kwargs.get('local', False)
+        self._local = local
         self.bjones = False
         self.__cgaudin = kwargs.get('cgaudin', True)
+        self.__cgaudin_applied = False
 
         self.code = ''
         self.cov = np.zeros((6, 6))
@@ -127,7 +129,7 @@ class Star(MetaStar):
             if 'RA' not in self._attributes or 'DEC' not in self._attributes:
                 raise ValueError("User must give 'ra' and 'dec' for local coordinates")
         else:
-            if not hasattr(self, 'code') and 'RA' not in self._attributes:
+            if not self.code and ('RA' not in self._attributes or 'DEC' not in self._attributes):
                 raise ValueError("User must give gaia Source ID 'code' or coordinates for the online search")
             self.__searchgaia(catalog=catalogue)
         if kwargs.get('nomad', True):
@@ -373,6 +375,7 @@ class Star(MetaStar):
             self.pmra, self.pmdec = edr3ToICRF(pmra = self.pmra, pmdec = self.pmdec,
                                                ra = self.ra.deg, dec = self.dec.deg, 
                                                G = self.mag['G'])
+            self.__cgaudin_applied = self.mag['G'] < 13
         else:
             self.__cgaudin = False
         self.meta_catalogue = {c: catalogue[c][0] for c in catalogue.columns}
@@ -423,10 +426,15 @@ class Star(MetaStar):
         self.cov = cov
 
         if self._verbose:
-            print('1 {} star found band={}'.format(self.catalogue._catalogue_description, self.mag))
-            print('star coordinate at J{}: RA={} +/- {}, DEC={} +/- {}'.format(self.epoch.jyear,
-                  self.ra.to_string(u.hourangle, sep='hms', precision=5), self.errors['ra'],
-                  self.dec.to_string(u.deg, sep='dms', precision=4), self.errors['dec']))
+            print(f'Downloading {catalog.name} ({catalog.cat_path}) star parameters '
+                  f'from {catalog._catalogue_service}')
+            details = [f'Source ID: {self.code}']
+            details.extend(f'{band} magnitude: {value:.3f}' for band, value in self.mag.items())
+            print('    ' + '; '.join(details))
+            print('    ICRS star coordinate at J{}: RA={} +/- {:.4f}, DEC={} +/- {:.4f}'.format(
+                self.epoch.jyear,
+                self.ra.to_string(u.hourangle, sep='hms', precision=5), self.errors['ra'].to(u.mas),
+                self.dec.to_string(u.deg, sep='dms', precision=4), self.errors['dec'].to(u.mas)))
 
     def __getcolors(self):
         """Searches for B, V, R, J, H, and K magnitudes in the NOMAD catalogue."""
@@ -624,12 +632,12 @@ class Star(MetaStar):
     def __str__(self):
         """Returns the string representation of the Star object."""
         out = ''
-        if hasattr(self, 'code'):
+        if not self._local and self.code:
             out += '{} star Source ID: {}\n'.format(self.catalogue._catalogue_description, self.code)
         else:
             out += 'User coordinates\n'
         text_cgaudin = ''
-        if self.__cgaudin:
+        if self.__cgaudin_applied:
             text_cgaudin = f'{self.catalogue._catalogue_description} Proper motion corrected as suggested by Cantat-Gaudin & Brandt (2021) \n'
         out += ('ICRS star coordinate at J{}:\n'
                 'RA={} +/- {:.4f}, DEC={} +/- {:.4f}\n'

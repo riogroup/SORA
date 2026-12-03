@@ -163,7 +163,7 @@ class MetaStar:
         if value not in [True, False]:
             raise AttributeError('bjones attribute must be True or False')
         if value and 'bjones_par' not in self._attributes:
-            if hasattr(self, 'code'):
+            if getattr(self, 'code', None):
                 catalogue = search_star(code=self.code, columns=['**'], catalog='I/347/gaia2dis', verbose=self._verbose)
             else:
                 catalogue = search_star(coord=self.coord, columns=['**'], radius=2*u.arcsec,

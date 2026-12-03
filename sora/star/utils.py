@@ -44,7 +44,10 @@ def search_star(**kwargs):
         'catalog', 'code', 'columns', 'coord', 'verbose', 'radius'])
     row_limit = 100
     if 'verbose' in kwargs and kwargs['verbose']:
-        print('\nDownloading star parameters from {}'.format(kwargs['catalog']))
+        if kwargs['catalog'] == 'I/297/out':
+            print('\nDownloading NOMAD photometry (I/297/out)')
+        else:
+            print('\nDownloading star parameters from {}'.format(kwargs['catalog']))
     if 'code' in kwargs:
         method, criteria = 'query_constraints', {'Source': kwargs['code']}
     elif 'coord' in kwargs:

@@ -154,11 +154,16 @@ class Catalogue(metaclass=ABCMeta):
         """
         output: dict = {'code': table[self.code].tolist()}
         params = ['ra', 'dec', 'pmra', 'pmdec', 'parallax', 'rad_vel']
-        units = [u.deg, u.deg, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s]
+        parameter_units = [
+            u.deg, u.deg, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s
+        ]
+        uncertainty_units = [
+            u.mas, u.mas, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s
+        ]
         errors = {}
         if self.errors is None:
             self.errors = [None]*6
-        for p, unit, err in zip(params, units, self.errors):
+        for p, unit, err, err_unit in zip(params, parameter_units, self.errors, uncertainty_units):
             if not getattr(self, p, None):
                 vals = np.zeros(len(table)) * unit
             else:
@@ -166,8 +171,8 @@ class Catalogue(metaclass=ABCMeta):
             vals[np.where(np.isnan(vals))] = 0 * unit
             output[p] = vals
             if err is not None and err in table.colnames:
-                vals = self._as_quantity(table, err, unit)
-                vals[np.where(np.isnan(vals))] = 0 * unit
+                vals = self._as_quantity(table, err, err_unit)
+                vals[np.where(np.isnan(vals))] = 0 * err_unit
                 errors[p] = vals
         output['errors'] = errors
         if isinstance(self.epoch, Time):
@@ -197,8 +202,13 @@ class Catalogue(metaclass=ABCMeta):
         return np.asarray(values, dtype=float)
 
     def _as_quantity(self, table, column, unit):
-        """Returns a table column as an astropy Quantity."""
-        return self._as_array(table, column) * unit
+        """Convert a column to ``unit``, assuming it only when no unit is given."""
+        column_unit = getattr(table[self._column_name(column)], 'unit', None)
+        source_unit = unit if column_unit is None else column_unit
+        # TAP/VOTable readers may reject notation accepted by the generic parser.
+        if isinstance(source_unit, u.UnrecognizedUnit):
+            source_unit = u.Unit(str(source_unit))
+        return (self._as_array(table, column) * u.Unit(source_unit)).to(unit)
 
     def get_simple_columns(self):
         """Returns the minimum set of columns required by SORA."""
