@@ -11,7 +11,7 @@ from sora.config.decorators import deprecated_alias, deprecated_function
 from .meta import MetaStar
 from .utils import search_star, van_belle, kervella, spatial_motion, choice_star
 from .catalog import (allowed_catalogues, should_fallback_to_gaiadr3,
-                      gaiadr3, VizierQueryError, VizierCatalogue)
+                      gaiadr3, VizierQueryError, VizierCatalogue, GaiaDR4ESACatalogue)
 
 warnings.simplefilter('always', UserWarning)
 
@@ -25,7 +25,7 @@ class Star(MetaStar):
     ----------
     catalogue : `str`, `Catalogue`
         The catalogue to download data. It can be ``'gaiadr2'``, ``'gaiaedr3'``,
-        ``'gaiadr3'``, ``'gaiadr3_linea'``, or a `Catalogue` object,
+        ``'gaiadr3'``, ``'gaiadr3_linea'``, ``'gaiadr4_esa'``, or a `Catalogue` object,
         default='gaiadr3_linea'.
 
     code : `str`
@@ -136,6 +136,8 @@ class Star(MetaStar):
             self.__getcolors()
         try:
             self.bjones = kwargs.get('bjones', False)
+        except VizierQueryError:
+            raise
         except ValueError:
             pass
 
@@ -315,7 +317,7 @@ class Star(MetaStar):
         ----------
         catalog : `Catalogue`
             Catalogue used to download data. It can be ``'gaiadr2'``,
-            ``'gaiaedr3'``, ``'gaiadr3'``, ``'gaiadr3_linea'``, or a
+            ``'gaiaedr3'``, ``'gaiadr3'``, ``'gaiadr3_linea'``, ``'gaiadr4_esa'``, or a
             `Catalogue` object.
         """
         catalogue = None
@@ -324,7 +326,7 @@ class Star(MetaStar):
             try:
                 catalogue = catalog.search_star(code=self.code)
             except Exception as e:
-                if isinstance(e, VizierQueryError):
+                if isinstance(e, VizierQueryError) or isinstance(catalog, GaiaDR4ESACatalogue):
                     raise
                 if should_fallback_to_gaiadr3(catalog, e):
                     warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
@@ -341,7 +343,7 @@ class Star(MetaStar):
                     if radius < max(search_radii):
                         print(f"Retrying search with a larger radius: {radius * 2}", end="\r")
                 except Exception as e:
-                    if isinstance(e, VizierQueryError):
+                    if isinstance(e, VizierQueryError) or isinstance(catalog, GaiaDR4ESACatalogue):
                         raise
                     if should_fallback_to_gaiadr3(catalog, e):
                         warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
@@ -349,11 +351,11 @@ class Star(MetaStar):
                     warnings.warn(f"Search failed at radius {radius}: {e}")
                 
             if not catalogue or len(catalogue) == 0:
-                raise ValueError('No star was found. It does not exist or the catalogue service is unavailable.')
+                raise ValueError(f'No star was found in {catalog._catalogue_description} within the search radii.')
         else:
             catalogue = catalog.search_star(coord=self.coord, radius=1 * u.arcsec)
         if len(catalogue) == 0:
-            raise ValueError('No star was found. It does not exist or VizieR is out.')
+            raise ValueError(f'No star was found in {catalog._catalogue_description}.')
         catalogue = catalogue[0]
         if len(catalogue) > 1:
             if self._verbose:

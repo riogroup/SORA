@@ -40,7 +40,7 @@ class _TimeoutSession(requests.Session):
             kwargs['timeout'] = self.request_timeout
         return super().request(method, url, **kwargs)
 
-class VizierQueryError(RuntimeError):
+class VizierQueryError(ValueError):
     """A VizieR query failed on the attempted servers."""
 
 
@@ -110,12 +110,13 @@ class Catalogue(metaclass=ABCMeta):
     correlations: dict = None
     ruwe: str = None
     duplicated_source: str = None
+    epoch_scale: str = None
 
     @property
     def _catalogue_service(self):
         """Returns the service used by the catalogue."""
         if hasattr(self, 'tap_url'):
-            return 'LIneA TAP'
+            return 'TAP'
         return 'VizieR'
 
     @property
@@ -178,7 +179,7 @@ class Catalogue(metaclass=ABCMeta):
         if isinstance(self.epoch, Time):
             output['epoch'] = Time(np.repeat(self.epoch, len(table)))
         else:
-            output['epoch'] = Time(self._as_array(table, self.epoch), format='jyear')
+            output['epoch'] = Time(self._as_array(table, self.epoch), format='jyear', scale=self.epoch_scale)
         if self.band is not None:
             bands = {}
             for keys, item in self.band.items():
@@ -396,11 +397,14 @@ class VizierCatalogue(Catalogue):
         return f'<VizierCatalogue: {self.name} defined in https://vizier.cds.unistra.fr/viz-bin/VizieR-3?-source={self.cat_path}>'
 
 
-class LineaGaiaCatalogue(Catalogue):
-    """Gaia catalogue served by the LIneA TAP service."""
+class TAPCatalogue(Catalogue):
+    """Catalogue served through TAP using ADQL and the shared HTTP timeouts."""
 
-    def __init__(self, tap_url='https://userquery.linea.org.br/tap', language=None, **kwargs):
-        """Initializes a LineaGaiaCatalogue object.
+    _tap_query_options = {}
+    _reject_overflow = False
+
+    def __init__(self, tap_url, language=None, service='TAP', **kwargs):
+        """Initialize a TAP catalogue without changing global client settings.
 
         Parameters
         ----------
@@ -408,12 +412,37 @@ class LineaGaiaCatalogue(Catalogue):
             URL of the TAP service.
         language : `str`, optional
             Query language passed to the TAP service.
+        service : `str`, optional
+            Service label used in reports and provenance metadata.
         **kwargs
             Catalogue metadata passed to `Catalogue`.
         """
         self.tap_url = tap_url
         self.language = language
-        super(LineaGaiaCatalogue, self).__init__(**kwargs)
+        self.service = service
+        super().__init__(**kwargs)
+
+    @property
+    def _catalogue_service(self):
+        return self.service
+
+    def _query_filters(self):
+        """Additional restrictions for regional queries; IDs are queried directly."""
+        return []
+
+    def _region_filter(self, coord, radius, width, height):
+        ra_deg = self._format_float(coord.ra.deg)
+        dec_deg = self._format_float(coord.dec.deg)
+        if radius is not None:
+            radius_deg = self._format_float(u.Quantity(radius).to_value(u.deg))
+            return (f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
+                    f"CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))")
+        if width is not None:
+            width_deg = self._format_float(u.Quantity(width).to_value(u.deg))
+            height_deg = self._format_float(u.Quantity(height if height is not None else width).to_value(u.deg))
+            return (f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
+                    f"BOX('ICRS', {ra_deg}, {dec_deg}, {width_deg}, {height_deg}))")
+        raise ValueError('At least a radius or width should be given as input')
 
     @staticmethod
     def _format_value(value):
@@ -427,9 +456,17 @@ class LineaGaiaCatalogue(Catalogue):
         """Runs a TAP query and returns the resulting table."""
         with _TimeoutSession(timeout) as session:
             tap = pyvo.dal.TAPService(self.tap_url, session=session)
-            if self.language is None:
-                return tap.run_sync(query).to_table()
-            return tap.run_sync(query, language=self.language).to_table()
+            options = dict(self._tap_query_options)
+            if self.language is not None:
+                options['language'] = self.language
+            result = tap.run_sync(query, **options)
+            if self._reject_overflow and str(result.query_status).upper() == 'OVERFLOW':
+                raise RuntimeError(f'{self.name} query was truncated by {self.tap_url}; '
+                                   'use a smaller region or more prediction divisions.')
+            table = result.to_table()
+            table.meta.update(catalogue=self.name, service=self._catalogue_service,
+                              table=self.cat_path, tap_url=self.tap_url)
+            return table
 
     @staticmethod
     def _format_float(value):
@@ -454,7 +491,7 @@ class LineaGaiaCatalogue(Catalogue):
         return filters
 
     def search_star(self, code=None, coord=None, radius=None, *, timeout=STAR_QUERY_TIMEOUT):
-        """Searches for a specific star in the LIneA Gaia catalogue.
+        """Searches for a specific star in the TAP catalogue.
 
         Parameters
         ----------
@@ -487,7 +524,7 @@ class LineaGaiaCatalogue(Catalogue):
 
     def search_region(self, coord, radius=None, width=None, height=None, columns=None,
                       row_limit=10_000_000, timeout=REGION_QUERY_TIMEOUT, column_filters=None, **kwargs):
-        """Searches the LIneA Gaia catalogue around a sky position.
+        """Searches the TAP catalogue around a sky position.
 
         Parameters
         ----------
@@ -523,26 +560,8 @@ class LineaGaiaCatalogue(Catalogue):
         if not isinstance(coord, SkyCoord):
             coord = SkyCoord(coord, unit=('hourangle', 'deg'))
         coord = coord.icrs
-        ra_deg = self._format_float(coord.ra.deg)
-        dec_deg = self._format_float(coord.dec.deg)
-
-        if radius is not None:
-            radius_deg = self._format_float(u.Quantity(radius).to_value(u.deg))
-            region_filter = (
-                f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
-                f"CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))"
-            )
-        elif width is not None:
-            width_deg = self._format_float(u.Quantity(width).to_value(u.deg))
-            height_deg = self._format_float(u.Quantity(height if height is not None else width).to_value(u.deg))
-            region_filter = (
-                f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
-                f"BOX('ICRS', {ra_deg}, {dec_deg}, {width_deg}, {height_deg}))"
-            )
-        else:
-            raise ValueError('At least a radius or width should be given as input')
-
-        query_filters = [region_filter]
+        region_filter = self._region_filter(coord, radius, width, height)
+        query_filters = [region_filter] + self._query_filters()
         query_filters.extend(self._format_column_filters(column_filters))
         top = f'TOP {int(row_limit)} ' if row_limit and row_limit > 0 else ''
         query = f"SELECT {top}{self._format_columns(columns)} FROM {self.cat_path} WHERE {' AND '.join(query_filters)}"
@@ -555,7 +574,94 @@ class LineaGaiaCatalogue(Catalogue):
 
     def __str__(self):
         """Returns the printable catalogue description."""
-        return f'<LineaGaiaCatalogue: {self.name} defined in {self.tap_url} ({self.cat_path})>'
+        return f'<{type(self).__name__}: {self.name} defined in {self.tap_url} ({self.cat_path})>'
+
+
+class LineaGaiaCatalogue(TAPCatalogue):
+    """Gaia catalogue served by LIneA, preserving its existing API and defaults."""
+
+    # Older pickles have no instance-level service attribute.
+    service = 'LIneA TAP'
+
+    def __init__(self, tap_url='https://userquery.linea.org.br/tap', language=None, **kwargs):
+        super().__init__(tap_url=tap_url, language=language, service='LIneA TAP', **kwargs)
+
+
+class GaiaDR4ESACatalogue(TAPCatalogue):
+    """Standard Gaia DR4 astrometry from ESA; nonlinear models are unsupported."""
+
+    _tap_query_options = {'maxrec': 10_000_000}
+    _reject_overflow = True
+    _solution_types = (31, 63, 95)
+    _origins = ('all_source_astrometry', 'gaia_source_environment', 'crowded_field_source')
+
+    def __init__(self, tap_url='https://gea.esac.esa.int/tap-server/tap', language=None, **kwargs):
+        kwargs.setdefault('epoch_scale', 'tcb')
+        super().__init__(tap_url=tap_url, language=language, service='Gaia ESA TAP', **kwargs)
+
+    def _query_filters(self):
+        origins = ', '.join(self._format_value(origin) for origin in self._origins)
+        return ['astrometric_params IN (31, 63, 95)',
+                f'astrometry_origin IN ({origins})',
+                'ra IS NOT NULL', 'dec IS NOT NULL', 'parallax IS NOT NULL',
+                'pmra IS NOT NULL', 'pmdec IS NOT NULL', 'ref_epoch IS NOT NULL']
+
+    def _region_filter(self, coord, radius, width, height):
+        region = super()._region_filter(coord, radius, width, height)
+        if radius is None and width is not None:
+            # An enclosing cone enables spatial indexing at ESA; BOX keeps the exact selection.
+            bound = (u.Quantity(width) + u.Quantity(height if height is not None else width)) / 2
+            if bound < 180 * u.deg:
+                cone = super()._region_filter(coord, bound, None, None)
+                return f'{cone} AND {region}'
+        return region
+
+    def get_simple_columns(self):
+        return list(dict.fromkeys(super().get_simple_columns() + [
+            'astrometric_params', 'astrometry_origin', 'unreliable_astrometry',
+            'unreliable_g_photometry', 'ruwe']))
+
+    def search_star(self, code=None, coord=None, radius=None, *, timeout=STAR_QUERY_TIMEOUT):
+        if code is not None:
+            text = str(code).strip()
+            if not text.isascii() or not text.isdigit():
+                raise ValueError('Gaia DR4 source_id must be an integer or a string of digits, not a float')
+            code = text
+        return super().search_star(code=code, coord=coord, radius=radius, timeout=timeout)
+
+    def search_region(self, coord, radius=None, width=None, height=None, columns=None,
+                      row_limit=10_000_000, timeout=REGION_QUERY_TIMEOUT, column_filters=None, **kwargs):
+        tables = super().search_region(coord, radius=radius, width=width, height=height,
+                                       columns=columns, row_limit=row_limit, timeout=timeout,
+                                       column_filters=column_filters, **kwargs)
+        if tables and row_limit and row_limit > 0 and len(tables[0]) >= row_limit:
+            warnings.warn('Gaia DR4 query reached row_limit; use a smaller region or more prediction divisions.')
+        return tables
+
+    def parse_catalogue(self, table):
+        for column in ('astrometric_params', 'astrometry_origin', self.ra, self.dec,
+                       self.parallax, self.pmra, self.pmdec, self.epoch):
+            if column not in table.colnames:
+                raise ValueError(f'Gaia DR4 astrometry requires column {column!r}')
+        solutions = np.ma.asarray(table['astrometric_params'])
+        origins = np.ma.asarray(table['astrometry_origin'])
+        supported = (np.isin(solutions.data, self._solution_types)
+                     & np.isin(origins.data, self._origins)
+                     & ~np.ma.getmaskarray(solutions) & ~np.ma.getmaskarray(origins))
+        if not np.all(supported):
+            raise ValueError('Unsupported Gaia DR4 astrometry: only standard solutions '
+                             '(astrometric_params 31, 63 or 95) are supported; '
+                             'incomplete, acceleration and orbital solutions are excluded.')
+        for column in (self.ra, self.dec, self.parallax, self.pmra, self.pmdec, self.epoch):
+            if not np.all(np.isfinite(self._as_array(table, column))):
+                raise ValueError(f'Gaia DR4 astrometry contains missing or invalid {column!r}')
+        if self.rad_vel not in table.colnames:
+            table = table.copy(copy_data=False)
+            table[self.rad_vel] = np.full(len(table), np.nan)
+        for flag in ('unreliable_astrometry', 'unreliable_g_photometry'):
+            if flag in table.colnames and np.any(np.ma.filled(table[flag], False)):
+                warnings.warn(f'Gaia DR4 flags {flag}; inspect the catalogue quality indicators.')
+        return super().parse_catalogue(table)
 
 
 def is_timeout_error(exc):
@@ -619,6 +725,13 @@ gaiadr3_linea = LineaGaiaCatalogue(name='GaiaDR3', cat_path='gaia_dr3.source', c
                                             ('pmra', 'pmdec'): 'pmra_pmdec_corr'},
                               ruwe='ruwe', duplicated_source='duplicated_source')
 
+gaiadr4_esa = GaiaDR4ESACatalogue(
+    name='GaiaDR4', cat_path='gaiadr4.gaia_source', code='source_id', ra='ra', dec='dec',
+    pmra='pmra', pmdec='pmdec', epoch='ref_epoch', epoch_scale='tcb', parallax='parallax',
+    rad_vel='radial_velocity', band={'G': 'phot_g_mean_mag'},
+    errors=['ra_error', 'dec_error', 'pmra_error', 'pmdec_error', 'parallax_error', 'radial_velocity_error'],
+    correlations=dict(gaiadr3_linea.correlations), ruwe='ruwe')
+
 epoch_ubsc = Time('J1991.25', scale='tdb')
 ubsc = VizierCatalogue(name='UBSC', cat_path='J/AJ/164/36/table2', code='HIP', ra='RA_ICRS', dec='DE_ICRS',
                        pmra='pmRA', pmdec='pmDE', epoch=epoch_ubsc, parallax='plx', band={'Hp': 'Hpmag'},
@@ -629,4 +742,5 @@ allowed_catalogues = SelectDefault(instance=Catalogue,
                                              'gaiadr2': gaiadr2, 
                                              'gaiaedr3': gaiaedr3,
                                              'gaiadr3': gaiadr3, 
+                                             'gaiadr4_esa': gaiadr4_esa,
                                              'ubsc': ubsc})
