@@ -1,4 +1,5 @@
 import warnings
+from copy import copy
 
 import astropy.units as u
 import numpy as np
@@ -9,7 +10,8 @@ from sora.config import input_tests
 from sora.config.decorators import deprecated_alias, deprecated_function
 from .meta import MetaStar
 from .utils import search_star, van_belle, kervella, spatial_motion, choice_star
-from .catalog import allowed_catalogues, gaiadr3, should_fallback_to_gaiadr3
+from .catalog import (allowed_catalogues, should_fallback_to_gaiadr3,
+                      gaiadr3, VizierQueryError, VizierCatalogue, GaiaDR4ESACatalogue)
 
 warnings.simplefilter('always', UserWarning)
 
@@ -23,7 +25,7 @@ class Star(MetaStar):
     ----------
     catalogue : `str`, `Catalogue`
         The catalogue to download data. It can be ``'gaiadr2'``, ``'gaiaedr3'``,
-        ``'gaiadr3'``, ``'gaiadr3_linea'``, or a `Catalogue` object,
+        ``'gaiadr3'``, ``'gaiadr3_linea'``, ``'gaiadr4_esa'``, or a `Catalogue` object,
         default='gaiadr3_linea'.
 
     code : `str`
@@ -87,18 +89,23 @@ class Star(MetaStar):
         self._attributes = {}
         self.mag = {}
         self.errors = {'ra': 0*u.mas, 'dec': 0*u.mas, 'parallax': 0*u.mas, 'pmra': 0*u.mas/u.year,
-                       'pmdec': 0*u.mas/u.year, 'rad_vel': 0*u.km/u.year}
+                       'pmdec': 0*u.mas/u.year, 'rad_vel': 0*u.km/u.s}
         allowed_kwargs = ['bjones', 'cgaudin', 'code', 'coord', 'dec', 'epoch', 'local', 'verbose', 'nomad', 'parallax',
                           'pmdec', 'pmra', 'ra', 'rad_vel']
         input_tests.check_kwargs(kwargs, allowed_kwargs=allowed_kwargs)
         catalogue = allowed_catalogues.get_default(catalogue)
+        if isinstance(catalogue, VizierCatalogue):
+            catalogue = copy(catalogue)
+        self._gaiadr3_fallback = copy(gaiadr3)
         self.catalogue = catalogue
         self._catalogue = catalogue.name
         self.catalogue_name = catalogue.name
         self._verbose = kwargs.get('verbose', True)
         local = kwargs.get('local', False)
+        self._local = local
         self.bjones = False
         self.__cgaudin = kwargs.get('cgaudin', True)
+        self.__cgaudin_applied = False
 
         self.code = ''
         self.cov = np.zeros((6, 6))
@@ -122,13 +129,15 @@ class Star(MetaStar):
             if 'RA' not in self._attributes or 'DEC' not in self._attributes:
                 raise ValueError("User must give 'ra' and 'dec' for local coordinates")
         else:
-            if not hasattr(self, 'code') and 'RA' not in self._attributes:
+            if not self.code and ('RA' not in self._attributes or 'DEC' not in self._attributes):
                 raise ValueError("User must give gaia Source ID 'code' or coordinates for the online search")
             self.__searchgaia(catalog=catalogue)
         if kwargs.get('nomad', True):
             self.__getcolors()
         try:
             self.bjones = kwargs.get('bjones', False)
+        except VizierQueryError:
+            raise
         except ValueError:
             pass
 
@@ -308,7 +317,7 @@ class Star(MetaStar):
         ----------
         catalog : `Catalogue`
             Catalogue used to download data. It can be ``'gaiadr2'``,
-            ``'gaiaedr3'``, ``'gaiadr3'``, ``'gaiadr3_linea'``, or a
+            ``'gaiaedr3'``, ``'gaiadr3'``, ``'gaiadr3_linea'``, ``'gaiadr4_esa'``, or a
             `Catalogue` object.
         """
         catalogue = None
@@ -317,9 +326,11 @@ class Star(MetaStar):
             try:
                 catalogue = catalog.search_star(code=self.code)
             except Exception as e:
+                if isinstance(e, VizierQueryError) or isinstance(catalog, GaiaDR4ESACatalogue):
+                    raise
                 if should_fallback_to_gaiadr3(catalog, e):
-                    warnings.warn('TapLinea timed out. Retrying Gaia DR3 search on VizieR.')
-                    return self.__searchgaia(catalog=gaiadr3)
+                    warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
+                    return self.__searchgaia(catalog=self._gaiadr3_fallback)
                 raise ValueError(f"Search by code failed: {e}")
         elif hasattr(self, 'coord') and self.coord:
             search_radii = [1, 2, 4, 8, 16, 32] * u.arcsec
@@ -332,17 +343,19 @@ class Star(MetaStar):
                     if radius < max(search_radii):
                         print(f"Retrying search with a larger radius: {radius * 2}", end="\r")
                 except Exception as e:
+                    if isinstance(e, VizierQueryError) or isinstance(catalog, GaiaDR4ESACatalogue):
+                        raise
                     if should_fallback_to_gaiadr3(catalog, e):
-                        warnings.warn('TapLinea timed out. Retrying Gaia DR3 search on VizieR.')
-                        return self.__searchgaia(catalog=gaiadr3)
+                        warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {self._gaiadr3_fallback._catalogue_description}.')
+                        return self.__searchgaia(catalog=self._gaiadr3_fallback)
                     warnings.warn(f"Search failed at radius {radius}: {e}")
                 
             if not catalogue or len(catalogue) == 0:
-                raise ValueError('No star was found. It does not exist or the catalogue service is unavailable.')
+                raise ValueError(f'No star was found in {catalog._catalogue_description} within the search radii.')
         else:
             catalogue = catalog.search_star(coord=self.coord, radius=1 * u.arcsec)
         if len(catalogue) == 0:
-            raise ValueError('No star was found. It does not exist or VizieR is out.')
+            raise ValueError(f'No star was found in {catalog._catalogue_description}.')
         catalogue = catalogue[0]
         if len(catalogue) > 1:
             if self._verbose:
@@ -350,6 +363,9 @@ class Star(MetaStar):
                 print('The list below is sorted by distance. Please select the correct star')
             catalogue = choice_star(catalogue, self.coord, catalog.get_choice_columns(), source='gaia')
         cat_data = catalog.parse_catalogue(catalogue)
+        self.catalogue = catalog
+        self._catalogue = catalog.name
+        self.catalogue_name = catalog.name
         keys = ['ra', 'dec', 'pmra', 'pmdec', 'parallax', 'rad_vel']
         for key in keys:
             setattr(self, key, cat_data[key][0])
@@ -361,6 +377,7 @@ class Star(MetaStar):
             self.pmra, self.pmdec = edr3ToICRF(pmra = self.pmra, pmdec = self.pmdec,
                                                ra = self.ra.deg, dec = self.dec.deg, 
                                                G = self.mag['G'])
+            self.__cgaudin_applied = self.mag['G'] < 13
         else:
             self.__cgaudin = False
         self.meta_catalogue = {c: catalogue[c][0] for c in catalogue.columns}
@@ -411,10 +428,15 @@ class Star(MetaStar):
         self.cov = cov
 
         if self._verbose:
-            print('1 {} star found band={}'.format(self.catalogue._catalogue_description, self.mag))
-            print('star coordinate at J{}: RA={} +/- {}, DEC={} +/- {}'.format(self.epoch.jyear,
-                  self.ra.to_string(u.hourangle, sep='hms', precision=5), self.errors['ra'],
-                  self.dec.to_string(u.deg, sep='dms', precision=4), self.errors['dec']))
+            print(f'Downloading {catalog.name} ({catalog.cat_path}) star parameters '
+                  f'from {catalog._catalogue_service}')
+            details = [f'Source ID: {self.code}']
+            details.extend(f'{band} magnitude: {value:.3f}' for band, value in self.mag.items())
+            print('    ' + '; '.join(details))
+            print('    ICRS star coordinate at J{}: RA={} +/- {:.4f}, DEC={} +/- {:.4f}'.format(
+                self.epoch.jyear,
+                self.ra.to_string(u.hourangle, sep='hms', precision=5), self.errors['ra'].to(u.mas),
+                self.dec.to_string(u.deg, sep='dms', precision=4), self.errors['dec'].to(u.mas)))
 
     def __getcolors(self):
         """Searches for B, V, R, J, H, and K magnitudes in the NOMAD catalogue."""
@@ -612,12 +634,12 @@ class Star(MetaStar):
     def __str__(self):
         """Returns the string representation of the Star object."""
         out = ''
-        if hasattr(self, 'code'):
+        if not self._local and self.code:
             out += '{} star Source ID: {}\n'.format(self.catalogue._catalogue_description, self.code)
         else:
             out += 'User coordinates\n'
         text_cgaudin = ''
-        if self.__cgaudin:
+        if self.__cgaudin_applied:
             text_cgaudin = f'{self.catalogue._catalogue_description} Proper motion corrected as suggested by Cantat-Gaudin & Brandt (2021) \n'
         out += ('ICRS star coordinate at J{}:\n'
                 'RA={} +/- {:.4f}, DEC={} +/- {:.4f}\n'

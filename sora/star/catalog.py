@@ -1,5 +1,7 @@
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass
+from numbers import Real
+import warnings
 
 import astropy.units as u
 import numpy as np
@@ -8,8 +10,85 @@ import requests
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from astroquery.vizier import Vizier
+from astroquery.exceptions import EmptyResponseError, TableParseError
 
 from sora.config.input_tests import SelectDefault
+
+
+VIZIER_SERVERS = (
+    "vizier.cfa.harvard.edu",
+    "vizier.cds.unistra.fr",
+)
+
+# HTTP request timeouts in seconds, shared by Gaia, VizieR and NOMAD queries.
+STAR_QUERY_TIMEOUT = 60
+REGION_QUERY_TIMEOUT = 120
+
+
+class _TimeoutSession(requests.Session):
+    """Apply a finite timeout to the HTTP requests issued by PyVO."""
+
+    def __init__(self, timeout):
+        if (isinstance(timeout, (bool, np.bool_)) or not isinstance(timeout, Real)
+                or not np.isfinite(timeout) or timeout <= 0):
+            raise ValueError('timeout must be a positive finite number of seconds')
+        super().__init__()
+        self.request_timeout = timeout
+
+    def request(self, method, url, **kwargs):
+        if kwargs.get('timeout') is None:
+            kwargs['timeout'] = self.request_timeout
+        return super().request(method, url, **kwargs)
+
+class VizierQueryError(ValueError):
+    """A VizieR query failed on the attempted servers."""
+
+
+def _vizier_failure(catalogue, failures, attempted):
+    return VizierQueryError(
+        f'VizieR query failed for {catalogue}. '
+        f'Servers attempted: {", ".join(attempted)}.\n'
+        + '\n'.join(failures)
+    )
+
+
+def _vizier_service_failure(error):
+    """Retry only transport failures and selected HTTP service errors."""
+    if isinstance(error, (requests.ConnectionError, requests.Timeout, TimeoutError)):
+        return True
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        status = error.response.status_code
+        return status in (404, 408, 429) or 500 <= status <= 599
+    return False
+
+
+def query_vizier_servers(factory, method, catalogue, client_options, query_options,
+                         *, automatic=False):
+    """Query VizieR, optionally using the internal order and warning on switches."""
+    options = dict(client_options)
+    if automatic and 'vizier_server' in options:
+        raise ValueError('Configure the internal VIZIER_SERVERS order instead.')
+    servers = VIZIER_SERVERS if automatic else (None,)
+    attempted = []
+    failures = []
+    for index, server in enumerate(servers):
+        client = factory(**options, **({'vizier_server': server} if server else {}))
+        host = client.VIZIER_SERVER
+        attempted.append(host)
+        try:
+            result = getattr(client, method)(catalog=catalogue, cache=False, **query_options)
+        except (requests.RequestException, TimeoutError, TableParseError, EmptyResponseError) as error:
+            failures.append(f'{host}: {error}')
+            if index + 1 < len(servers) and _vizier_service_failure(error):
+                warnings.warn(f'VizieR ({host}) failed for {catalogue}: {error}. '
+                              f'Retrying on {servers[index + 1]}.')
+                continue
+            raise _vizier_failure(catalogue, failures, attempted) from error
+        # A successful empty response ends the search, without contacting another host.
+        tables = result.values() if hasattr(result, 'values') else result
+        for table in tables:
+            table.meta['vizier_server'] = host
+        return result, host
 
 
 @dataclass
@@ -31,12 +110,13 @@ class Catalogue(metaclass=ABCMeta):
     correlations: dict = None
     ruwe: str = None
     duplicated_source: str = None
+    epoch_scale: str = None
 
     @property
     def _catalogue_service(self):
         """Returns the service used by the catalogue."""
         if hasattr(self, 'tap_url'):
-            return 'LIneA TAP'
+            return 'TAP'
         return 'VizieR'
 
     @property
@@ -56,7 +136,7 @@ class Catalogue(metaclass=ABCMeta):
 
     @abstractmethod
     def search_region(self, coord, radius=None, width=None, height=None, columns=None, verbose=False,
-                      row_limit=10000000, timeout=600, **kwargs):
+                      row_limit=10000000, timeout=REGION_QUERY_TIMEOUT, **kwargs):
         """Searches for stars in a sky region."""
         pass
 
@@ -75,11 +155,16 @@ class Catalogue(metaclass=ABCMeta):
         """
         output: dict = {'code': table[self.code].tolist()}
         params = ['ra', 'dec', 'pmra', 'pmdec', 'parallax', 'rad_vel']
-        units = [u.deg, u.deg, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s]
+        parameter_units = [
+            u.deg, u.deg, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s
+        ]
+        uncertainty_units = [
+            u.mas, u.mas, u.mas / u.year, u.mas / u.year, u.mas, u.km / u.s
+        ]
         errors = {}
         if self.errors is None:
             self.errors = [None]*6
-        for p, unit, err in zip(params, units, self.errors):
+        for p, unit, err, err_unit in zip(params, parameter_units, self.errors, uncertainty_units):
             if not getattr(self, p, None):
                 vals = np.zeros(len(table)) * unit
             else:
@@ -87,14 +172,14 @@ class Catalogue(metaclass=ABCMeta):
             vals[np.where(np.isnan(vals))] = 0 * unit
             output[p] = vals
             if err is not None and err in table.colnames:
-                vals = self._as_quantity(table, err, unit)
-                vals[np.where(np.isnan(vals))] = 0 * unit
+                vals = self._as_quantity(table, err, err_unit)
+                vals[np.where(np.isnan(vals))] = 0 * err_unit
                 errors[p] = vals
         output['errors'] = errors
         if isinstance(self.epoch, Time):
             output['epoch'] = Time(np.repeat(self.epoch, len(table)))
         else:
-            output['epoch'] = Time(self._as_array(table, self.epoch), format='jyear')
+            output['epoch'] = Time(self._as_array(table, self.epoch), format='jyear', scale=self.epoch_scale)
         if self.band is not None:
             bands = {}
             for keys, item in self.band.items():
@@ -118,8 +203,13 @@ class Catalogue(metaclass=ABCMeta):
         return np.asarray(values, dtype=float)
 
     def _as_quantity(self, table, column, unit):
-        """Returns a table column as an astropy Quantity."""
-        return self._as_array(table, column) * unit
+        """Convert a column to ``unit``, assuming it only when no unit is given."""
+        column_unit = getattr(table[self._column_name(column)], 'unit', None)
+        source_unit = unit if column_unit is None else column_unit
+        # TAP/VOTable readers may reject notation accepted by the generic parser.
+        if isinstance(source_unit, u.UnrecognizedUnit):
+            source_unit = u.Unit(str(source_unit))
+        return (self._as_array(table, column) * u.Unit(source_unit)).to(unit)
 
     def get_simple_columns(self):
         """Returns the minimum set of columns required by SORA."""
@@ -198,7 +288,12 @@ class VizierCatalogue(Catalogue):
         """Initializes a VizierCatalogue object."""
         super(VizierCatalogue, self).__init__(**kwargs)
 
-    def search_star(self, code=None, coord=None, radius=None):
+    @property
+    def _catalogue_service(self):
+        host = getattr(self, '_last_vizier_server', None)
+        return f'VizieR ({host})' if host else 'VizieR'
+
+    def search_star(self, code=None, coord=None, radius=None, *, timeout=STAR_QUERY_TIMEOUT):
         """Searches for a specific star in the catalogue.
 
         Parameters
@@ -211,6 +306,9 @@ class VizierCatalogue(Catalogue):
             ICRS coordinates may also be entered as a string.
         radius : `number`
             Radius of the circular region to query.
+
+        timeout : `number`, optional
+            HTTP request timeout in seconds. Default: 60 s.
 
         Returns
         -------
@@ -232,18 +330,20 @@ class VizierCatalogue(Catalogue):
             If both alternatives are provided, only the first is used.
         """
         if code is not None:
-            vquery = Vizier(columns=['**'], timeout=600)
             kwargs = {self.code: code}
-            catalogue = vquery.query_constraints(catalog=self.cat_path, cache=False, **kwargs)
+            catalogue, self._last_vizier_server = query_vizier_servers(
+                Vizier, 'query_constraints', self.cat_path,
+                dict(columns=['**'], timeout=timeout), kwargs,
+                automatic=True)
         elif coord is not None:
-            catalogue = self.search_region(coord=coord, radius=radius)
+            catalogue = self.search_region(coord=coord, radius=radius, timeout=timeout)
         else:
             raise ValueError('At least a code or coord should be given as input')
         # TODO(Implement choice star if necessary)
         return catalogue
 
     def search_region(self, coord, radius=None, width=None, height=None, columns=None,
-                      row_limit=10_000_000, timeout=600, **kwargs):
+                      row_limit=10_000_000, timeout=REGION_QUERY_TIMEOUT, **kwargs):
         """Searches the catalogue around a sky position.
 
         Parameters
@@ -268,7 +368,7 @@ class VizierCatalogue(Catalogue):
             Maximum number of rows that will be fetched from the result
             (set to -1 for unlimited). Default: ``row_limit=10_000_000``.
         timeout : `number`
-            Timeout for connecting to server in seconds. Default: ``timeout=600``.
+            HTTP request timeout in seconds. Default: 120 s.
         **kwargs
             Additional keyword arguments passed to `astroquery.vizier.Vizier`.
 
@@ -281,8 +381,11 @@ class VizierCatalogue(Catalogue):
             columns = self.get_simple_columns()
         elif columns is None:
             columns = ['**']
-        vquery = Vizier(columns=columns, row_limit=row_limit, timeout=timeout, **kwargs)
-        catalogue = vquery.query_region(coord, radius=radius, width=width, height=height, catalog=self.cat_path, cache=False)
+        catalogue, self._last_vizier_server = query_vizier_servers(
+            Vizier, 'query_region', self.cat_path,
+            dict(columns=columns, row_limit=row_limit, timeout=timeout, **kwargs),
+            dict(coordinates=coord, radius=radius, width=width, height=height),
+            automatic=True)
         return catalogue
 
     def __repr__(self):
@@ -294,11 +397,14 @@ class VizierCatalogue(Catalogue):
         return f'<VizierCatalogue: {self.name} defined in https://vizier.cds.unistra.fr/viz-bin/VizieR-3?-source={self.cat_path}>'
 
 
-class LineaGaiaCatalogue(Catalogue):
-    """Gaia catalogue served by the LIneA TAP service."""
+class TAPCatalogue(Catalogue):
+    """Catalogue served through TAP using ADQL and the shared HTTP timeouts."""
 
-    def __init__(self, tap_url='https://userquery.linea.org.br/tap', language=None, **kwargs):
-        """Initializes a LineaGaiaCatalogue object.
+    _tap_query_options = {}
+    _reject_overflow = False
+
+    def __init__(self, tap_url, language=None, service='TAP', **kwargs):
+        """Initialize a TAP catalogue without changing global client settings.
 
         Parameters
         ----------
@@ -306,12 +412,37 @@ class LineaGaiaCatalogue(Catalogue):
             URL of the TAP service.
         language : `str`, optional
             Query language passed to the TAP service.
+        service : `str`, optional
+            Service label used in reports and provenance metadata.
         **kwargs
             Catalogue metadata passed to `Catalogue`.
         """
         self.tap_url = tap_url
         self.language = language
-        super(LineaGaiaCatalogue, self).__init__(**kwargs)
+        self.service = service
+        super().__init__(**kwargs)
+
+    @property
+    def _catalogue_service(self):
+        return self.service
+
+    def _query_filters(self):
+        """Additional restrictions for regional queries; IDs are queried directly."""
+        return []
+
+    def _region_filter(self, coord, radius, width, height):
+        ra_deg = self._format_float(coord.ra.deg)
+        dec_deg = self._format_float(coord.dec.deg)
+        if radius is not None:
+            radius_deg = self._format_float(u.Quantity(radius).to_value(u.deg))
+            return (f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
+                    f"CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))")
+        if width is not None:
+            width_deg = self._format_float(u.Quantity(width).to_value(u.deg))
+            height_deg = self._format_float(u.Quantity(height if height is not None else width).to_value(u.deg))
+            return (f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
+                    f"BOX('ICRS', {ra_deg}, {dec_deg}, {width_deg}, {height_deg}))")
+        raise ValueError('At least a radius or width should be given as input')
 
     @staticmethod
     def _format_value(value):
@@ -321,13 +452,21 @@ class LineaGaiaCatalogue(Catalogue):
             return text
         return "'{}'".format(text.replace("'", "''"))
 
-    def _run_query(self, query):
+    def _run_query(self, query, timeout=STAR_QUERY_TIMEOUT):
         """Runs a TAP query and returns the resulting table."""
-        session = requests.Session()
-        tap = pyvo.dal.TAPService(self.tap_url, session=session)
-        if self.language is None:
-            return tap.run_sync(query).to_table()
-        return tap.run_sync(query, language=self.language).to_table()
+        with _TimeoutSession(timeout) as session:
+            tap = pyvo.dal.TAPService(self.tap_url, session=session)
+            options = dict(self._tap_query_options)
+            if self.language is not None:
+                options['language'] = self.language
+            result = tap.run_sync(query, **options)
+            if self._reject_overflow and str(result.query_status).upper() == 'OVERFLOW':
+                raise RuntimeError(f'{self.name} query was truncated by {self.tap_url}; '
+                                   'use a smaller region or more prediction divisions.')
+            table = result.to_table()
+            table.meta.update(catalogue=self.name, service=self._catalogue_service,
+                              table=self.cat_path, tap_url=self.tap_url)
+            return table
 
     @staticmethod
     def _format_float(value):
@@ -351,8 +490,8 @@ class LineaGaiaCatalogue(Catalogue):
             filters.append(f'{column} {str(expression).strip()}')
         return filters
 
-    def search_star(self, code=None, coord=None, radius=None):
-        """Searches for a specific star in the LIneA Gaia catalogue.
+    def search_star(self, code=None, coord=None, radius=None, *, timeout=STAR_QUERY_TIMEOUT):
+        """Searches for a specific star in the TAP catalogue.
 
         Parameters
         ----------
@@ -363,6 +502,10 @@ class LineaGaiaCatalogue(Catalogue):
         radius : `astropy.units.Quantity`, optional
             Radius of the circular region to query when ``coord`` is used.
 
+        timeout : `number`, optional
+            HTTP request timeout in seconds, for both ID and coordinate searches.
+            Default: 60 s.
+
         Returns
         -------
         catalogue : `list`
@@ -370,9 +513,9 @@ class LineaGaiaCatalogue(Catalogue):
         """
         if code is not None:
             query = f'SELECT * FROM {self.cat_path} WHERE {self.code} = {self._format_value(code)}'
-            catalogue = self._run_query(query)
+            catalogue = self._run_query(query, timeout=timeout)
         elif coord is not None:
-            catalogue = self.search_region(coord=coord, radius=radius)
+            catalogue = self.search_region(coord=coord, radius=radius, timeout=timeout)
         else:
             raise ValueError('At least a code or coord should be given as input')
         if isinstance(catalogue, list):
@@ -380,8 +523,8 @@ class LineaGaiaCatalogue(Catalogue):
         return [] if len(catalogue) == 0 else [catalogue]
 
     def search_region(self, coord, radius=None, width=None, height=None, columns=None,
-                      row_limit=10_000_000, timeout=600, column_filters=None, **kwargs):
-        """Searches the LIneA Gaia catalogue around a sky position.
+                      row_limit=10_000_000, timeout=REGION_QUERY_TIMEOUT, column_filters=None, **kwargs):
+        """Searches the TAP catalogue around a sky position.
 
         Parameters
         ----------
@@ -400,7 +543,8 @@ class LineaGaiaCatalogue(Catalogue):
             Maximum number of rows to fetch. Non-positive values remove the
             ``TOP`` clause.
         timeout : `number`, optional
-            Accepted for API compatibility with VizieR catalogues.
+            HTTP request timeout in seconds, applied to PyVO requests.
+            Default: 120 s.
         column_filters : `dict`, optional
             Additional ADQL filter expressions keyed by column name.
         **kwargs
@@ -411,35 +555,17 @@ class LineaGaiaCatalogue(Catalogue):
         catalogue : `list`
             Empty list when no source is found, or a list containing one table.
         """
-        del timeout, kwargs
+        del kwargs
 
         if not isinstance(coord, SkyCoord):
             coord = SkyCoord(coord, unit=('hourangle', 'deg'))
         coord = coord.icrs
-        ra_deg = self._format_float(coord.ra.deg)
-        dec_deg = self._format_float(coord.dec.deg)
-
-        if radius is not None:
-            radius_deg = self._format_float(u.Quantity(radius).to_value(u.deg))
-            region_filter = (
-                f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
-                f"CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))"
-            )
-        elif width is not None:
-            width_deg = self._format_float(u.Quantity(width).to_value(u.deg))
-            height_deg = self._format_float(u.Quantity(height if height is not None else width).to_value(u.deg))
-            region_filter = (
-                f"1=CONTAINS(POINT('ICRS', {self.ra}, {self.dec}), "
-                f"BOX('ICRS', {ra_deg}, {dec_deg}, {width_deg}, {height_deg}))"
-            )
-        else:
-            raise ValueError('At least a radius or width should be given as input')
-
-        query_filters = [region_filter]
+        region_filter = self._region_filter(coord, radius, width, height)
+        query_filters = [region_filter] + self._query_filters()
         query_filters.extend(self._format_column_filters(column_filters))
         top = f'TOP {int(row_limit)} ' if row_limit and row_limit > 0 else ''
         query = f"SELECT {top}{self._format_columns(columns)} FROM {self.cat_path} WHERE {' AND '.join(query_filters)}"
-        catalogue = self._run_query(query)
+        catalogue = self._run_query(query, timeout=timeout)
         return [] if len(catalogue) == 0 else [catalogue]
 
     def __repr__(self):
@@ -448,7 +574,94 @@ class LineaGaiaCatalogue(Catalogue):
 
     def __str__(self):
         """Returns the printable catalogue description."""
-        return f'<LineaGaiaCatalogue: {self.name} defined in {self.tap_url} ({self.cat_path})>'
+        return f'<{type(self).__name__}: {self.name} defined in {self.tap_url} ({self.cat_path})>'
+
+
+class LineaGaiaCatalogue(TAPCatalogue):
+    """Gaia catalogue served by LIneA, preserving its existing API and defaults."""
+
+    # Older pickles have no instance-level service attribute.
+    service = 'LIneA TAP'
+
+    def __init__(self, tap_url='https://userquery.linea.org.br/tap', language=None, **kwargs):
+        super().__init__(tap_url=tap_url, language=language, service='LIneA TAP', **kwargs)
+
+
+class GaiaDR4ESACatalogue(TAPCatalogue):
+    """Standard Gaia DR4 astrometry from ESA; nonlinear models are unsupported."""
+
+    _tap_query_options = {'maxrec': 10_000_000}
+    _reject_overflow = True
+    _solution_types = (31, 63, 95)
+    _origins = ('all_source_astrometry', 'gaia_source_environment', 'crowded_field_source')
+
+    def __init__(self, tap_url='https://gea.esac.esa.int/tap-server/tap', language=None, **kwargs):
+        kwargs.setdefault('epoch_scale', 'tcb')
+        super().__init__(tap_url=tap_url, language=language, service='Gaia ESA TAP', **kwargs)
+
+    def _query_filters(self):
+        origins = ', '.join(self._format_value(origin) for origin in self._origins)
+        return ['astrometric_params IN (31, 63, 95)',
+                f'astrometry_origin IN ({origins})',
+                'ra IS NOT NULL', 'dec IS NOT NULL', 'parallax IS NOT NULL',
+                'pmra IS NOT NULL', 'pmdec IS NOT NULL', 'ref_epoch IS NOT NULL']
+
+    def _region_filter(self, coord, radius, width, height):
+        region = super()._region_filter(coord, radius, width, height)
+        if radius is None and width is not None:
+            # An enclosing cone enables spatial indexing at ESA; BOX keeps the exact selection.
+            bound = (u.Quantity(width) + u.Quantity(height if height is not None else width)) / 2
+            if bound < 180 * u.deg:
+                cone = super()._region_filter(coord, bound, None, None)
+                return f'{cone} AND {region}'
+        return region
+
+    def get_simple_columns(self):
+        return list(dict.fromkeys(super().get_simple_columns() + [
+            'astrometric_params', 'astrometry_origin', 'unreliable_astrometry',
+            'unreliable_g_photometry', 'ruwe']))
+
+    def search_star(self, code=None, coord=None, radius=None, *, timeout=STAR_QUERY_TIMEOUT):
+        if code is not None:
+            text = str(code).strip()
+            if not text.isascii() or not text.isdigit():
+                raise ValueError('Gaia DR4 source_id must be an integer or a string of digits, not a float')
+            code = text
+        return super().search_star(code=code, coord=coord, radius=radius, timeout=timeout)
+
+    def search_region(self, coord, radius=None, width=None, height=None, columns=None,
+                      row_limit=10_000_000, timeout=REGION_QUERY_TIMEOUT, column_filters=None, **kwargs):
+        tables = super().search_region(coord, radius=radius, width=width, height=height,
+                                       columns=columns, row_limit=row_limit, timeout=timeout,
+                                       column_filters=column_filters, **kwargs)
+        if tables and row_limit and row_limit > 0 and len(tables[0]) >= row_limit:
+            warnings.warn('Gaia DR4 query reached row_limit; use a smaller region or more prediction divisions.')
+        return tables
+
+    def parse_catalogue(self, table):
+        for column in ('astrometric_params', 'astrometry_origin', self.ra, self.dec,
+                       self.parallax, self.pmra, self.pmdec, self.epoch):
+            if column not in table.colnames:
+                raise ValueError(f'Gaia DR4 astrometry requires column {column!r}')
+        solutions = np.ma.asarray(table['astrometric_params'])
+        origins = np.ma.asarray(table['astrometry_origin'])
+        supported = (np.isin(solutions.data, self._solution_types)
+                     & np.isin(origins.data, self._origins)
+                     & ~np.ma.getmaskarray(solutions) & ~np.ma.getmaskarray(origins))
+        if not np.all(supported):
+            raise ValueError('Unsupported Gaia DR4 astrometry: only standard solutions '
+                             '(astrometric_params 31, 63 or 95) are supported; '
+                             'incomplete, acceleration and orbital solutions are excluded.')
+        for column in (self.ra, self.dec, self.parallax, self.pmra, self.pmdec, self.epoch):
+            if not np.all(np.isfinite(self._as_array(table, column))):
+                raise ValueError(f'Gaia DR4 astrometry contains missing or invalid {column!r}')
+        if self.rad_vel not in table.colnames:
+            table = table.copy(copy_data=False)
+            table[self.rad_vel] = np.full(len(table), np.nan)
+        for flag in ('unreliable_astrometry', 'unreliable_g_photometry'):
+            if flag in table.colnames and np.any(np.ma.filled(table[flag], False)):
+                warnings.warn(f'Gaia DR4 flags {flag}; inspect the catalogue quality indicators.')
+        return super().parse_catalogue(table)
 
 
 def is_timeout_error(exc):
@@ -461,7 +674,9 @@ def is_timeout_error(exc):
 
 def should_fallback_to_gaiadr3(catalogue, exc):
     """Returns True when a LIneA TAP query should fall back to VizieR Gaia DR3."""
-    return isinstance(catalogue, LineaGaiaCatalogue) and is_timeout_error(exc)
+    return (isinstance(catalogue, LineaGaiaCatalogue)
+            and catalogue.name == 'GaiaDR3' and is_timeout_error(exc))
+
 
 
 gaiadr2 = VizierCatalogue(name='GaiaDR2', cat_path='I/345/gaia2', code='Source', ra='RA_ICRS', dec='DE_ICRS',
@@ -510,6 +725,13 @@ gaiadr3_linea = LineaGaiaCatalogue(name='GaiaDR3', cat_path='gaia_dr3.source', c
                                             ('pmra', 'pmdec'): 'pmra_pmdec_corr'},
                               ruwe='ruwe', duplicated_source='duplicated_source')
 
+gaiadr4_esa = GaiaDR4ESACatalogue(
+    name='GaiaDR4', cat_path='gaiadr4.gaia_source', code='source_id', ra='ra', dec='dec',
+    pmra='pmra', pmdec='pmdec', epoch='ref_epoch', epoch_scale='tcb', parallax='parallax',
+    rad_vel='radial_velocity', band={'G': 'phot_g_mean_mag'},
+    errors=['ra_error', 'dec_error', 'pmra_error', 'pmdec_error', 'parallax_error', 'radial_velocity_error'],
+    correlations=dict(gaiadr3_linea.correlations), ruwe='ruwe')
+
 epoch_ubsc = Time('J1991.25', scale='tdb')
 ubsc = VizierCatalogue(name='UBSC', cat_path='J/AJ/164/36/table2', code='HIP', ra='RA_ICRS', dec='DE_ICRS',
                        pmra='pmRA', pmdec='pmDE', epoch=epoch_ubsc, parallax='plx', band={'Hp': 'Hpmag'},
@@ -520,4 +742,5 @@ allowed_catalogues = SelectDefault(instance=Catalogue,
                                              'gaiadr2': gaiadr2, 
                                              'gaiaedr3': gaiaedr3,
                                              'gaiadr3': gaiadr3, 
+                                             'gaiadr4_esa': gaiadr4_esa,
                                              'ubsc': ubsc})

@@ -1,4 +1,5 @@
 import warnings
+from copy import copy
 
 import astropy.constants as const
 import astropy.units as u
@@ -142,7 +143,7 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
 
     catalogue : `str`, `Catalogue`, default='gaiadr3_linea'
         The catalogue to download data. It can be ``'gaiadr2'``, ``'gaiaedr3'``,
-        ``'gaiadr3'``, ``'gaiadr3_linea'``, or a Catalogue object.
+        ``'gaiadr3'``, ``'gaiadr3_linea'``, ``'gaiadr4_esa'``, or a Catalogue object.
 
     step : `int`, `float`, default=60
         Step, in seconds, of ephemeris times for search.
@@ -188,7 +189,8 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
         PredictionTable with the occultation params for each event.
     """
     from sora.observer import Observer, Spacecraft
-    from sora.star.catalog import allowed_catalogues, gaiadr3, should_fallback_to_gaiadr3
+    from sora.star.catalog import (allowed_catalogues, should_fallback_to_gaiadr3,
+                                   gaiadr3, VizierCatalogue, REGION_QUERY_TIMEOUT)
     from .table import PredictionTable
 
     if reference_center != 'geocenter' and not isinstance(reference_center, (Observer, Spacecraft)):
@@ -214,9 +216,14 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
 
     # define catalogue parameters
     catalog = allowed_catalogues.get_default(catalogue)
+    if isinstance(catalog, VizierCatalogue):
+        catalog = copy(catalog)
+    fallback_catalog = copy(gaiadr3)
+    catalogue_queries = []
 
     def build_query_kwargs(active_catalog):
-        kwds = {'columns': 'simple', 'row_limit': 10000000, 'timeout': 600}
+        kwds = {'columns': 'simple', 'row_limit': 10000000,
+                'timeout': REGION_QUERY_TIMEOUT}
         active_mag_lim = mag_lim
         if active_mag_lim is not None:
             if isinstance(active_mag_lim, (int, float)):
@@ -273,14 +280,21 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
             catalogue = catalog.search_region(pos_search, width=width, height=height, **kwds)
         except Exception as e:
             if should_fallback_to_gaiadr3(catalog, e):
-                warnings.warn('TapLinea timed out. Retrying Gaia DR3 search on VizieR.')
-                catalog = gaiadr3
+                warnings.warn(f'LIneA TAP timed out. Retrying Gaia DR3 on {fallback_catalog._catalogue_description}.')
+                catalog = fallback_catalog
                 kwds = build_query_kwargs(catalog)
                 catalogue = catalog.search_region(pos_search, width=width, height=height, **kwds)
             else:
                 raise
+        query_metadata = {'catalogue': catalog.name,
+                          'service': catalog._catalogue_service,
+                          'table': catalog.cat_path,
+                          'vizier_server': getattr(catalog, '_last_vizier_server', None)}
+        if hasattr(catalog, 'tap_url'):
+            query_metadata['tap_url'] = catalog.tap_url
+        catalogue_queries.append(query_metadata)
         if len(catalogue) == 0:
-            print('    No star found. The region is too small or VizieR is out.')
+            print(f'    No star found in {catalog._catalogue_description} for this region.')
             continue
         catalogue = catalogue[0]
         if verbose:
@@ -312,7 +326,8 @@ def prediction(time_beg, time_end, body=None, ephem=None, mag_lim=None, catalogu
     meta = {'name': ephem.name or getattr(body, 'shortname', ''), 'time_beg': time_beg, 'time_end': time_end,
             'maglim': mag_lim, 'max_ca': mindist, 'radius': radius.to(u.km).value,
             'error_ra': ephem.error_ra.to(u.mas).value, 'error_dec': ephem.error_dec.to(u.mas).value,
-            'ephem': ephem.meta['kernels'], 'catalogue': catalog.name}
+            'ephem': ephem.meta['kernels'], 'catalogue': catalog.name,
+            'catalogue_queries': catalogue_queries}
     if not occs:
         print('\nNo stellar occultation was found.')
         return PredictionTable(meta=meta)
