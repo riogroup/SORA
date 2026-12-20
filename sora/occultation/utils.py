@@ -72,7 +72,54 @@ def positionv(star, ephem, observer, time):
     return f, g, vf, vg
 
 
-def filter_negative_chord(chord, chisquare, step=1, sigma=0):
+# Bound temporary arrays even for densely sampled paths. A float64 array
+# of this size uses 12 MB. Several coordinate arrays coexist.
+_MAX_PAIRS = 1_500_000
+
+
+def _outside_ellipses(f, g, sigma, center_f, center_g, radius, oblateness, angle):
+    """Test every solution against one path segment."""
+    from sora.extra.utils import _ellipse_radius
+
+    df = f[None, :] - center_f[:, None]
+    dg = g[None, :] - center_g[:, None]
+    # Preserve rounding at tangencies: hypot can change the strict test.
+    r = np.sqrt(df**2 + dg**2)
+    cut = r < 1.5 * radius[:, None]
+    theta = np.arctan2(dg, df)
+    model = _ellipse_radius(theta, radius[:, None], oblateness[:, None], angle[:, None], where=cut)
+    return np.all((r - model + sigma > 0) | ~cut, axis=1)
+
+
+def _negative_chord_block(args):
+    """Prune distant points and reject obvious crossings before the full test."""
+    f, g, sigma, center_f, center_g, radius, oblateness, angle = args
+    params = center_f, center_g, radius, oblateness, angle
+    keep = np.ones(len(radius), dtype=bool)
+    for start in range(0, len(f), _MAX_PAIRS):
+        path = slice(start, start + _MAX_PAIRS)
+        fp, gp = f[path], g[path]
+        # The distance to the rectangle enclosing all centers is a lower
+        # bound on the distance to every center, even for a curved path.
+        df = fp - np.clip(fp, np.fmin.reduce(center_f), np.fmax.reduce(center_f))
+        dg = gp - np.clip(gp, np.fmin.reduce(center_g), np.fmax.reduce(center_g))
+        near = np.sqrt(df**2 + dg**2) < 1.5 * np.fmax.reduce(radius)
+        if not near.any():
+            continue
+        fp, gp = fp[near], gp[near]
+
+        # A single failed point rejects a solution. Try a likely crossing
+        # first, without assuming the path is straight or evenly sampled.
+        i = np.argmin((fp - center_f.mean())**2 + (gp - center_g.mean())**2)
+        keep &= _outside_ellipses(fp[i:i + 1], gp[i:i + 1], sigma, *params)
+        if not keep.any():
+            break
+        if len(fp) > 1:
+            keep[keep] = _outside_ellipses(fp, gp, sigma, *(x[keep] for x in params))
+    return keep
+
+
+def filter_negative_chord(chord, chisquare, step=1, sigma=0, *, block_size=100_000, threads=1):
     """Filters ellipse solutions that are incompatible with a negative chord.
 
     Parameters
@@ -92,17 +139,31 @@ def filter_negative_chord(chord, chisquare, step=1, sigma=0):
     sigma : `int`, `float`, default=0
         Uncertainty of the expected ellipse, in km.
 
+    block_size : `int`, default=100000
+        Maximum solutions per block. Blocks are reduced automatically to
+        process at most 1,500,000 solution and path point pairs at a time
+        per worker. Longer paths are split into segments.
+
+    threads : `int`, default=1
+        Number of worker processes. The default runs in the calling process.
+        Temporary memory scales with the number of active workers.
+
     Returns
     -------
     filtered_chisquare : `sora.extra.ChiSquare`
         ChiSquare object containing only the ellipse solutions compatible with
-        the negative chord.
+        the negative chord. Blocking and parallel execution preserve the
+        original selection and row order.
     """
+    from multiprocessing import Pool
+    from operator import index
+
     from sora.config.visuals import progressbar
     from sora.extra import ChiSquare
-    from sora.extra.utils import get_ellipse_points
 
-    keep = []
+    block_size, threads = index(block_size), index(threads)
+    if block_size < 1 or threads < 1:
+        raise ValueError('block_size and threads must be positive')
     if step == 'exposure':
         try:
             step = chord.lightcurve.exptime/10.
@@ -117,24 +178,25 @@ def filter_negative_chord(chord, chisquare, step=1, sigma=0):
             f_all, g_all = chord.get_fg(time=time_exposure*u.s + chord.lightcurve.tref)
     else:
         f_all, g_all = chord.path(segment='full', step=step)
-    for i in progressbar(range(len(chisquare.data['chi2'])), 'Filter chord: {}'.format(chord.name)):
-        df_all = (f_all - chisquare.data['center_f'][i])
-        dg_all = (g_all - chisquare.data['center_g'][i])
 
-        r_all = np.sqrt(df_all**2 + dg_all**2)
-        cut = r_all < 1.5*chisquare.data['equatorial_radius'][i]
-        df_path = df_all[cut]
-        dg_path = dg_all[cut]
-        r_path = r_all[cut]
-        theta_path = np.arctan2(dg_path, df_path)
+    f_all, g_all = np.atleast_1d(f_all, g_all)
+    block_size = min(block_size, max(1, _MAX_PAIRS // max(1, len(f_all))))
+    n = len(chisquare.data['chi2'])
+    starts = range(0, n, block_size)
+    keep = np.empty(n, dtype=bool)
+    keys = ('center_f', 'center_g', 'equatorial_radius', 'oblateness', 'position_angle')
+    blocks = ((f_all, g_all, sigma, *(chisquare.data[key][i:i + block_size] for key in keys))
+              for i in starts)
 
-        r_ellipse = get_ellipse_points(theta_path,
-                                       equatorial_radius=chisquare.data['equatorial_radius'][i],
-                                       oblateness=chisquare.data['oblateness'][i],
-                                       center_f=chisquare.data['center_f'][i],
-                                       center_g=chisquare.data['center_g'][i],
-                                       position_angle=chisquare.data['position_angle'][i])[2]
-        keep.append(np.all(r_path - r_ellipse + sigma > 0))
+    def collect(masks):
+        for i in progressbar(starts, 'Filter chord: {}'.format(chord.name)):
+            keep[i:i + block_size] = next(masks)
+
+    if threads == 1 or len(starts) <= 1:
+        collect(map(_negative_chord_block, blocks))
+    else:
+        with Pool(processes=min(threads, len(starts))) as pool:
+            collect(pool.imap(_negative_chord_block, blocks))
 
     filtered_chisquare = ChiSquare(chisquare.data['chi2'][keep], chisquare.npts,
                                    center_f=chisquare.data['center_f'][keep],
@@ -143,6 +205,7 @@ def filter_negative_chord(chord, chisquare, step=1, sigma=0):
                                    oblateness=chisquare.data['oblateness'][keep],
                                    position_angle=chisquare.data['position_angle'][keep])
     return filtered_chisquare
+
 
 def calc_geometric_albedo(equivalent_radius, H_obj, equivalent_radius_error=0, H_obj_error=0, H_sun=-26.74, verbose=True):
     """Calculates the geometric albedo.
