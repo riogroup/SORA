@@ -12,6 +12,11 @@ from sora.extra import ChiSquare
 __all__ = ['fit_ellipse', 'fit_to_limb', 'fit_shape']
 
 
+def _merge_ellipse_results(pool_result):
+    """Concatenate each fit parameter in the worker order returned by starmap."""
+    return [np.concatenate(column) for column in zip(*pool_result)]
+
+
 @deprecated_alias(pos_angle='position_angle', dpos_angle='dposition_angle', log='verbose')  # remove this line for v1.0
 def fit_ellipse(*args, equatorial_radius, dequatorial_radius=0, center_f=0, dcenter_f=0, center_g=0,
                 dcenter_g=0, oblateness=0, doblateness=0, position_angle=0, dposition_angle=0,
@@ -297,15 +302,11 @@ def fit_ellipse(*args, equatorial_radius, dequatorial_radius=0, center_f=0, dcen
             with Pool(processes=threads) as pool:
                 pool_result = pool.starmap(__fit_ellipse_parallel, pool_args)
 
-            result = [[],[],[],[],[],[]]
+            result = _merge_ellipse_results(pool_result)
+            del pool_result
 
-            for j in range(6):
-                for i in range(threads):
-                    for k in pool_result[i][j]:
-                        result[j].append(k)
-
-        chisquare = ChiSquare(np.array(result[0]), len(values), center_f=np.array(result[1]), center_g=np.array(result[2]),
-                              equatorial_radius=np.array(result[3]), oblateness=np.array(result[4]), position_angle=np.array(result[5]))
+        chisquare = ChiSquare(result[0], len(values), center_f=result[1], center_g=result[2],
+                              equatorial_radius=result[3], oblateness=result[4], position_angle=result[5])
 
     controle_f4 = Time.now()
     if verbose:
