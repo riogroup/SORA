@@ -43,11 +43,20 @@ def get_ellipse_points(theta, equatorial_radius, oblateness=0.0, center_f=0.0, c
     theta : `float`, array-like
         Input angular coordinate, in radians.
     """
+    r_model = _ellipse_radius(theta, equatorial_radius, oblateness, position_angle)
+    x_model = r_model * np.cos(theta) + center_f
+    y_model = r_model * np.sin(theta) + center_g
+    return x_model, y_model, r_model, theta
+
+
+def _ellipse_radius(theta, equatorial_radius, oblateness, position_angle, *, where=None):
+    """Compute broadcast radii at theta (radians), optionally only where requested."""
     a = equatorial_radius
     b = equatorial_radius - equatorial_radius * oblateness
     phi = position_angle * (np.pi / 180.0)
     ang = theta + phi
-    r_model = (a * b) / np.sqrt((a * np.sin(ang)) ** 2 + (b * np.cos(ang)) ** 2)
-    x_model = r_model * np.cos(theta) + center_f
-    y_model = r_model * np.sin(theta) + center_g
-    return x_model, y_model, r_model, theta
+    denominator = np.sqrt((a * np.sin(ang)) ** 2 + (b * np.cos(ang)) ** 2)
+    if where is None:
+        return (a * b) / denominator
+    # Ignore singularities outside the chord cut, as in the serial filter.
+    return np.divide(a * b, denominator, where=where, out=denominator)
