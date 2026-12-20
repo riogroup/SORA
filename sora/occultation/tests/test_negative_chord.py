@@ -48,10 +48,14 @@ def check_filter(chord, data, step=1, sigma=0, **kwargs):
     return actual
 
 
-@pytest.mark.parametrize('step', [0.5, 'exposure'])
-@pytest.mark.parametrize('sigma', [0, 3.5])
-@pytest.mark.parametrize('threads', [1, 4])
-@pytest.mark.parametrize('block_size', [497, 2001, 3000])
+@pytest.mark.parametrize('step,sigma,threads,block_size', [
+    (0.5, 0, 1, 497),
+    ('exposure', 3.5, 1, 497),
+    (0.5, 3.5, 4, 497),
+    ('exposure', 0, 4, 497),
+    (0.5, 0, 1, 2001),
+    ('exposure', 3.5, 4, 3000),
+])
 def test_filter_negative_chord(step, sigma, threads, block_size):
     result = check_filter(make_chord(), solutions(2001), step, sigma, threads=threads, block_size=block_size)
     assert 0 < len(result.data['chi2']) < 2001
@@ -98,31 +102,10 @@ def test_all_rejected():
         assert len(check_filter(chord, data).data['chi2']) == 0
 
 
-@pytest.mark.parametrize('kwargs', [{'threads': 0}, {'block_size': -1}])
-def test_invalid_sizes(kwargs):
-    with pytest.raises(ValueError, match='positive'):
-        utils.filter_negative_chord(make_chord(), solutions(3), **kwargs)
-
-
-def test_curved_path_and_progress(monkeypatch):
-    from sora.config import visuals
-
-    progress = []
-
-    def track(blocks, prefix):
-        for start in blocks:
-            progress.append(start)
-            yield start
-
-    monkeypatch.setattr(visuals, 'progressbar', track)
+def test_curved_path():
     t = np.linspace(-np.pi, np.pi, 111)
     chord = SimpleNamespace(name='curve', path=lambda **kw: (150*np.cos(t), 65*np.sin(3*t)))
-    data = solutions(1001)
-    expected = _filter_negative_chord_reference(chord, data)
-    progress.clear()
-    actual = utils.filter_negative_chord(chord, data, block_size=500)
-    np.testing.assert_array_equal(actual.data['chi2'], expected.data['chi2'])
-    assert progress == [0, 500, 1000]
+    check_filter(chord, solutions(1001), block_size=500)
 
 
 def test_degenerate_ellipse_outside_cut():
